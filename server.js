@@ -594,13 +594,19 @@ async function runWorkspaceTool(name, input = {}, who = "gm") {
 // (Finance got "user messages must have non-empty content"), and the full
 // 6-section briefing could be cut short. Only tokens actually used are billed.
 const MAX_OUTPUT_TOKENS = 4000;
+// Writing up to 4,000 tokens of Arabic (the full morning briefing) takes more
+// than a minute; with 60 s the 9 AM briefing failed with "Request timed out."
+// (2026-12-01). A slow answer now gets 3 minutes; a request that really hangs
+// is tried once more instead of three times.
+const CLAUDE_TIMEOUT_MS = 180000;
+const CLAUDE_MAX_RETRIES = 1;
 
 async function callClaude({ system, messages, tools }) {
   let res;
   try {
     res = await anthropic.messages.create(
       wellFormed({ model: MODEL, max_tokens: MAX_OUTPUT_TOKENS, system, messages, ...(tools ? { tools } : {}) }),
-      { timeout: 60000 }
+      { timeout: CLAUDE_TIMEOUT_MS, maxRetries: CLAUDE_MAX_RETRIES }
     );
   } catch (e) {
     throw friendlyApiError(e); // out of credit → one Arabic sentence instead of the raw 400
