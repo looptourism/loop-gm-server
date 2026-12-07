@@ -57,5 +57,8 @@ test("numbers continue on their own; the saved company TRN is used when none is 
   assert.deepEqual([invoice.number, invoice.company.trn, invoice.company.name], ["0003", "104827648700001", "Loop Travel & Tourism"]);
   assert.deepEqual(INVOICE_TOOL.input_schema.required, ["customer", "items"]);
   const withBank = buildInvoice(base({ company: { iban: " AE070331234567890123456 ", address: "أبوظبي", bankName: "" } }), { now: NOW, company: { trn: "104827648700001", email: "info@loop.ae" } }).invoice.company;
-  assert.deepEqual([withBank.iban, withBank.address, withBank.email, withBank.bankName, withBank.trn], ["AE070331234567890123456", "أبوظبي", "info@loop.ae", undefined, "104827648700001"]);
+  assert.deepEqual([withBank.iban, withBank.address, withBank.email, withBank.bankName, withBank.trn], ["AE070331234567890123456", "أبوظبي", "info@loop.ae", "Abu Dhabi Islamic Bank (ADIB)", "104827648700001"]);
+  // the owner's own details (2026-12-07) are there with nothing saved yet
+  const fresh = buildInvoice(base(), { now: NOW }).invoice.company;
+  assert.deepEqual([fresh.email, fresh.bankName, fresh.iban], ["looptourism@outlook.com", "Abu Dhabi Islamic Bank (ADIB)", "AE720500000000019394119"]);
 });

@@ -4,13 +4,15 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>فاتورة — Loop</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap">
 <style>
+  /* Tajawal (Boutros Fonts, SIL Open Font License), served by this server so
+     the invoice never depends on an outside font service */
+  @font-face { font-family: "Tajawal"; font-weight: 400; src: url("/assets/fonts/tajawal/Tajawal-Regular.ttf") format("truetype"); }
+  @font-face { font-family: "Tajawal"; font-weight: 500; src: url("/assets/fonts/tajawal/Tajawal-Medium.ttf") format("truetype"); }
+  @font-face { font-family: "Tajawal"; font-weight: 700; src: url("/assets/fonts/tajawal/Tajawal-Bold.ttf") format("truetype"); }
   :root { --bg: #0e0f14; --card: #171922; --text: #f1f1f4; --muted: #a3a6b4; --accent: #8b7cf6; }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: "IBM Plex Sans Arabic", -apple-system, system-ui, sans-serif; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: "Tajawal", -apple-system, system-ui, sans-serif; }
   header { position: sticky; top: 0; z-index: 2; display: flex; gap: 10px; align-items: center; padding: 12px 16px; background: rgba(14,15,20,.92); backdrop-filter: blur(10px); border-bottom: 1px solid rgba(255,255,255,.08); }
   header h1 { font-size: 16px; margin: 0; flex: 1; }
   button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; }
@@ -34,7 +36,7 @@
 // a JPEG in a small PDF written here — no PDF library needed.
 const W = 1240, H = 1754, M = 80;                       // A4 at 150 dpi, margin
 const L = M, R = W - M, CW = R - L;
-const FONT = '"IBM Plex Sans Arabic", -apple-system, "Geeza Pro", "DejaVu Sans", sans-serif';
+const FONT = '"Tajawal", -apple-system, "Geeza Pro", "DejaVu Sans", sans-serif';
 // one restrained palette taken from the logo's warm charcoal
 const INK = "#2b2724", TXT = "#37312e", MUTED = "#7d7671", RULE = "#d8d3cf", SOFT = "#f5f3f1";
 const money = (n) => Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -90,7 +92,8 @@ function amountInWords(total, currency) {
 }
 
 async function draw(inv) {
-  try { await Promise.all([document.fonts.load(`700 30px "IBM Plex Sans Arabic"`), document.fonts.load(`600 20px "IBM Plex Sans Arabic"`), document.fonts.load(`400 20px "IBM Plex Sans Arabic"`)]); } catch {}
+  // the canvas only uses a font that is already loaded: load each weight, in Arabic and Latin, first
+  try { await Promise.all([400, 500, 700].map((w) => document.fonts.load(`${w} 20px "Tajawal"`, "فاتورة Invoice 0123"))); } catch {}
   const logo = await loadImage("/assets/logo.png");
   const co = inv.company || {}, cu = inv.customer || {};
   const tax = inv.titleEn === "Tax Invoice";
@@ -228,7 +231,8 @@ async function draw(inv) {
     bank.forEach(([en, ar, v], k) => {
       const by = y + 44 + 40 + k * 40;
       text(g, en, L + pad, by, { size: 16, color: MUTED }); text(g, ar, R - pad, by, { size: 16, color: MUTED, align: "right" });
-      text(g, v, W / 2, by, { size: 19, weight: 600, align: "center", dir: isAr(v) ? "rtl" : "ltr" });
+      const shown = en === "IBAN" ? String(v).replace(/\s+/g, "").replace(/(.{4})/g, "$1 ").trim() : v;   // IBAN in groups of four
+      text(g, shown, W / 2, by, { size: 19, weight: 600, align: "center", dir: isAr(v) ? "rtl" : "ltr" });
     });
     y += h + 24;
   }

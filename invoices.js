@@ -11,6 +11,9 @@ const DEFAULT_COMPANY = {
   nameAr: "لوب للسفر والسياحة",
   country: "الإمارات العربية المتحدة",
   phone: "+971 54 544 4003",
+  email: "looptourism@outlook.com",
+  bankName: "Abu Dhabi Islamic Bank (ADIB)",
+  iban: "AE720500000000019394119",   // owner, 2026-12-07 (checksum verified)
 };
 
 const fils = (aed) => Math.round(Number(aed) * 100);
