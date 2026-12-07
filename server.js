@@ -1553,9 +1553,11 @@ function createInvoiceFromTool(input, made) {
   store.invoices = store.invoices.slice(-500);
   const n = parseInt(invoice.number, 10);
   if (Number.isFinite(n) && n > (store.invoiceSeq || 0)) store.invoiceSeq = n;
-  if (invoice.company.trn && invoice.company.trn !== company.trn) {
+  // Loop's own details (TRN, address, bank…) are kept for the next invoices.
+  const { name, nameAr, country, phone, ...given } = invoice.company;
+  if (JSON.stringify({ ...company, ...given }) !== JSON.stringify(company)) {
     store.settings = store.settings || {};
-    store.settings.company = { ...company, trn: invoice.company.trn };
+    store.settings.company = { ...company, ...Object.fromEntries(Object.entries(given).filter(([, v]) => v)) };
   }
   saveStore(store);
   made.push({ id: invoice.id, number: invoice.number, customer: invoice.customer.name, total: invoice.total, currency: invoice.currency });

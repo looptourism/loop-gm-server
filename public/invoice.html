@@ -32,142 +32,227 @@
 // The invoice is drawn on canvases (one per A4 page, 150 dpi) with the phone's
 // own text engine, so Arabic is shaped correctly, then each page is wrapped as
 // a JPEG in a small PDF written here — no PDF library needed.
-const W = 1240, H = 1754, M = 90;                      // A4 at 150 dpi, margin
+const W = 1240, H = 1754, M = 80;                       // A4 at 150 dpi, margin
+const L = M, R = W - M, CW = R - L;
 const FONT = '"IBM Plex Sans Arabic", -apple-system, "Geeza Pro", "DejaVu Sans", sans-serif';
-const INK = "#1b1b22", MUTED = "#6b6f7d", LINE = "#e4e2ea", ACCENT = "#5b4bd6", TINT = "#f3f1fd";
+// one restrained palette taken from the logo's warm charcoal
+const INK = "#2b2724", TXT = "#37312e", MUTED = "#7d7671", RULE = "#d8d3cf", SOFT = "#f5f3f1";
 const money = (n) => Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const isAr = (s) => /[؀-ۿ]/.test(String(s || ""));
 
 function newPage() {
   const c = document.createElement("canvas"); c.width = W; c.height = H;
-  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, W, H);
-  g.direction = "rtl"; g.textBaseline = "alphabetic";
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, W, H); g.textBaseline = "alphabetic";
   return { c, g };
 }
-function text(g, s, x, y, { size = 24, weight = 400, color = INK, align = "right", dir = "rtl" } = {}) {
-  g.font = `${weight} ${size}px ${FONT}`; g.fillStyle = color; g.textAlign = align; g.direction = dir;
+// text in its own direction: Arabic right-to-left, everything else left-to-right
+function text(g, s, x, y, { size = 20, weight = 400, color = TXT, align = "left", dir } = {}) {
+  g.font = `${weight} ${size}px ${FONT}`; g.fillStyle = color; g.textAlign = align;
+  g.direction = dir || (isAr(s) ? "rtl" : "ltr");
   g.fillText(String(s ?? ""), x, y);
 }
-// An Arabic label, then a value written left-to-right (a phone number, a TRN,
-// "5%") just to its left — drawn apart so the bidi rules cannot reverse it.
-function labelled(g, label, value, xRight, y, { size = 22, weight = 400, color = MUTED, valueWeight = weight, valueColor = color } = {}) {
-  text(g, label, xRight, y, { size, weight, color });
-  g.font = `${weight} ${size}px ${FONT}`;
-  const w = g.measureText(label).width;
-  text(g, value, xRight - w - 10, y, { size, weight: valueWeight, color: valueColor, align: "right", dir: "ltr" });
+const widthOf = (g, s, size, weight = 400) => { g.font = `${weight} ${size}px ${FONT}`; return g.measureText(String(s ?? "")).width; };
+// a bilingual label: English at the left edge, Arabic at the right edge
+function bi(g, en, ar, x1, x2, y, o = {}) { text(g, en, x1, y, { ...o, align: "left" }); text(g, ar, x2, y, { ...o, align: "right" }); }
+function rect(g, x, y, w, h, { fill, stroke, lw = 1.5 } = {}) {
+  if (fill) { g.fillStyle = fill; g.fillRect(x, y, w, h); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw; g.strokeRect(x + lw / 2, y + lw / 2, w - lw, h - lw); }
 }
+function hline(g, x1, x2, y, color = RULE, lw = 1.5) { g.fillStyle = color; g.fillRect(x1, y, x2 - x1, lw); }
 function wrap(g, s, maxW, size, weight = 400) {
-  g.font = `${weight} ${size}px ${FONT}`;
   const words = String(s || "").split(/\s+/); const lines = []; let cur = "";
-  for (const w of words) {
-    const t = cur ? cur + " " + w : w;
-    if (g.measureText(t).width <= maxW || !cur) cur = t; else { lines.push(cur); cur = w; }
-  }
+  for (const w of words) { const t = cur ? cur + " " + w : w; if (widthOf(g, t, size, weight) <= maxW || !cur) cur = t; else { lines.push(cur); cur = w; } }
   if (cur) lines.push(cur);
   return lines.length ? lines : [""];
 }
-function loadImage(src) {
-  return new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
+function loadImage(src) { return new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; }); }
+
+// "Two Thousand Six Hundred Twenty-Five" — the amount in words, as UAE invoices print it
+function words(n) {
+  const ones = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve", "Thirteen", "Fourteen", "Fifteen", "Sixteen", "Seventeen", "Eighteen", "Nineteen"];
+  const tens = ["", "", "Twenty", "Thirty", "Forty", "Fifty", "Sixty", "Seventy", "Eighty", "Ninety"];
+  const under1000 = (x) => {
+    const h = Math.floor(x / 100), r = x % 100, out = [];
+    if (h) out.push(ones[h] + " Hundred");
+    if (r) out.push(r < 20 ? ones[r] : tens[Math.floor(r / 10)] + (r % 10 ? "-" + ones[r % 10] : ""));
+    return out.join(" ");
+  };
+  if (n === 0) return "Zero";
+  const parts = []; const scales = [[1e9, "Billion"], [1e6, "Million"], [1e3, "Thousand"]];
+  for (const [v, name] of scales) if (n >= v) { parts.push(under1000(Math.floor(n / v)) + " " + name); n %= v; }
+  if (n) parts.push(under1000(n));
+  return parts.join(" ");
+}
+function amountInWords(total, currency) {
+  const f = Math.round(total * 100), whole = Math.floor(f / 100), fils = f % 100;
+  const cur = currency === "AED" ? "UAE Dirhams" : currency;
+  return `${cur} ${words(whole)}${fils ? ` and ${words(fils)} ${currency === "AED" ? "Fils" : "Cents"}` : ""} Only`;
 }
 
 async function draw(inv) {
-  try { await document.fonts.load(`700 30px "IBM Plex Sans Arabic"`); await document.fonts.load(`400 24px "IBM Plex Sans Arabic"`); } catch {}
+  try { await Promise.all([document.fonts.load(`700 30px "IBM Plex Sans Arabic"`), document.fonts.load(`600 20px "IBM Plex Sans Arabic"`), document.fonts.load(`400 20px "IBM Plex Sans Arabic"`)]); } catch {}
   const logo = await loadImage("/assets/logo.png");
-  const pages = [];
-  let p = newPage(); pages.push(p);
-  const R = W - M, L = M;
+  const co = inv.company || {}, cu = inv.customer || {};
+  const tax = inv.titleEn === "Tax Invoice";
+  const pages = []; let p = newPage(); pages.push(p);
+  const g0 = p.g;
   let y = M;
 
-  // header: title on the right, logo on the left
-  text(p.g, inv.title, R, y + 46, { size: 48, weight: 700 });
-  text(p.g, inv.titleEn, R, y + 88, { size: 24, color: MUTED, dir: "ltr" });
-  if (logo) { const h = 90, w = (logo.width / logo.height) * h; p.g.drawImage(logo, L, y, Math.min(w, 360), h); }
-  y += 130;
-  p.g.fillStyle = ACCENT; p.g.fillRect(L, y, R - L, 4); y += 50;
-
-  // seller (right) and invoice details (left)
-  const co = inv.company || {};
-  let ys = y;
-  text(p.g, co.nameAr, R, ys + 30, { size: 30, weight: 700 }); ys += 44;
-  text(p.g, co.name, R, ys + 22, { size: 22, color: MUTED, dir: "ltr" }); ys += 36;
-  if (co.trn) { labelled(p.g, "الرقم الضريبي (TRN):", co.trn, R, ys + 22, { weight: 600, color: INK }); ys += 36; }
-  if (co.phone) { labelled(p.g, "هاتف:", co.phone, R, ys + 22); ys += 36; }
-  if (co.country) { text(p.g, co.country, R, ys + 22, { size: 22, color: MUTED }); ys += 36; }
-  const meta = [["رقم الفاتورة", inv.number], ["التاريخ", inv.date], ["العملة", inv.currency]];
-  let ym = y;
-  for (const [k, v] of meta) {
-    text(p.g, k, L + 400, ym + 24, { size: 22, color: MUTED });
-    text(p.g, v, L, ym + 24, { size: 24, weight: 700, align: "left", dir: "ltr" });
-    ym += 42;
+  // ---- letterhead: logo left, company right --------------------------------
+  if (logo) { const h = 104, w = Math.min((logo.width / logo.height) * h, 300); g0.drawImage(logo, L, y, w, h); }
+  let ry = y + 30;
+  text(g0, co.nameAr, R, ry, { size: 30, weight: 700, color: INK, align: "right" }); ry += 32;
+  text(g0, co.name, R, ry, { size: 20, weight: 600, color: TXT, align: "right" }); ry += 28;
+  for (const s of [co.address, co.address && co.country && co.address.includes(co.country) ? "" : co.country, [co.phone, co.email].filter(Boolean).join("   ·   "), co.website].filter(Boolean)) {
+    text(g0, s, R, ry, { size: 17, color: MUTED, align: "right" }); ry += 24;
   }
-  y = Math.max(ys, ym) + 30;
+  if (co.trn) { text(g0, `TRN  ${co.trn}`, R, ry, { size: 17, weight: 600, color: TXT, align: "right" }); ry += 24; }
+  y = Math.max(y + 104, ry - 10) + 24;
+  hline(g0, L, R, y, INK, 3); y += 52;
 
-  // customer box
-  const cu = inv.customer || {};
-  const cuLines = [[null, cu.name], cu.phone && ["هاتف:", cu.phone], cu.email && ["البريد:", cu.email], cu.trn && ["الرقم الضريبي (TRN):", cu.trn]].filter(Boolean);
-  const boxH = 64 + cuLines.length * 38;
-  p.g.fillStyle = TINT; p.g.fillRect(L, y, R - L, boxH);
-  text(p.g, "فاتورة إلى", R - 24, y + 40, { size: 20, weight: 600, color: ACCENT });
-  cuLines.forEach(([k, v], i) => (k ? labelled(p.g, k, v, R - 24, y + 80 + i * 38) : text(p.g, v, R - 24, y + 80 + i * 38, { size: 28, weight: 700 })));
-  y += boxH + 40;
+  // ---- title -------------------------------------------------------------
+  text(g0, inv.titleEn.toUpperCase(), W / 2, y + 8, { size: 34, weight: 700, color: INK, align: "center" });
+  text(g0, inv.title, W / 2, y + 50, { size: 24, weight: 600, color: MUTED, align: "center" });
+  y += 90;
 
-  // items table — columns from the right: #, description, qty, unit price, amount
-  const col = { n: R - 10, desc: R - 70, qty: L + 470, unit: L + 300, amt: L + 10 };
-  const descW = (R - 70) - (L + 520);
-  const head = (pg, yy) => {
-    pg.g.fillStyle = INK; pg.g.fillRect(L, yy, R - L, 56);
-    const o = { size: 22, weight: 600, color: "#fff" };
-    text(pg.g, "#", col.n, yy + 37, o); text(pg.g, "الوصف", col.desc, yy + 37, o);
-    text(pg.g, "الكمية", col.qty, yy + 37, { ...o, align: "center" });
-    text(pg.g, "سعر الوحدة", col.unit, yy + 37, { ...o, align: "center" });
-    text(pg.g, "المبلغ", col.amt, yy + 37, { ...o, align: "left" });
-    return yy + 56;
+  // ---- bill to (left) and invoice details (right) ------------------------
+  const gap = 30, bw = (CW - gap) / 2, bx2 = L + bw + gap, pad = 18;
+  const details = [["Invoice No.", "رقم الفاتورة", inv.number], ["Invoice Date", "تاريخ الفاتورة", inv.date], ["Currency", "العملة", inv.currency]];
+  if (tax) details.push(["Supplier TRN", "الرقم الضريبي للمورد", co.trn]);
+  const custRows = [["Phone", "الهاتف", cu.phone], ["Email", "البريد", cu.email], ["Customer TRN", "الرقم الضريبي", cu.trn]].filter((r) => r[2]);
+  const rowH = 52, headH = 46;
+  const boxH = Math.max(headH + 64 + custRows.length * rowH, headH + 8 + details.length * rowH) + 30;
+  // a row: English label over its Arabic, value at the right edge
+  const row = (x, w, en, ar, v, yy, big) => {
+    text(g0, en, x + pad, yy - 8, { size: 15, color: MUTED, dir: "ltr" });
+    text(g0, ar, x + pad, yy + 14, { size: 14, color: MUTED, align: "left", dir: "rtl" });
+    text(g0, v, x + w - pad, yy + 4, { size: big ? 20 : 19, weight: big ? 700 : 600, color: INK, align: "right", dir: "ltr" });
   };
-  y = head(p, y);
-  inv.items.forEach((it, i) => {
-    const lines = wrap(p.g, it.description, descW, 24);
-    const rowH = 28 + lines.length * 36;
-    if (y + rowH > H - M - 80) { p = newPage(); pages.push(p); y = head(p, M); }
-    if (i % 2) { p.g.fillStyle = "#fafafc"; p.g.fillRect(L, y, R - L, rowH); }
-    text(p.g, i + 1, col.n, y + 46, { size: 22, color: MUTED });
-    lines.forEach((s, k) => text(p.g, s, col.desc, y + 46 + k * 36, { size: 24 }));
-    text(p.g, it.qty, col.qty, y + 46, { size: 24, align: "center", dir: "ltr" });
-    text(p.g, money(it.unitPrice), col.unit, y + 46, { size: 24, align: "center", dir: "ltr" });
-    text(p.g, money(it.amount), col.amt, y + 46, { size: 24, weight: 600, align: "left", dir: "ltr" });
-    y += rowH;
-    p.g.fillStyle = LINE; p.g.fillRect(L, y - 2, R - L, 2);
+  for (const [x, en, ar] of [[L, "Bill To", "فاتورة إلى"], [bx2, "Invoice Details", "بيانات الفاتورة"]]) {
+    rect(g0, x, y, bw, boxH, { stroke: RULE });
+    rect(g0, x, y, bw, headH, { fill: SOFT });
+    bi(g0, en, ar, x + pad, x + bw - pad, y + 31, { size: 18, weight: 600, color: INK });
+  }
+  let cy = y + headH + 44;
+  text(g0, cu.name, isAr(cu.name) ? L + bw - pad : L + pad, cy, { size: 24, weight: 700, color: INK, align: isAr(cu.name) ? "right" : "left" });
+  cy += 14;
+  for (const [en, ar, v] of custRows) { cy += rowH; row(L, bw, en, ar, v, cy, false); }
+  let dy = y + headH + 8;
+  details.forEach(([en, ar, v], i) => {
+    dy += rowH;
+    if (i) hline(g0, bx2 + pad, bx2 + bw - pad, dy - 30, "#ece8e5", 1);
+    row(bx2, bw, en, ar, v, dy, true);
   });
+  y += boxH + 36;
 
-  // totals
-  const totals = [
-    [inv.pricesIncludeVat ? "المجموع قبل الضريبة" : "المجموع", "", money(inv.subtotal), false],
-    ["ضريبة القيمة المضافة", `${inv.vatRate}%`, money(inv.vat), false],
-    ["الإجمالي", inv.currency, money(inv.total), true],
+  // ---- items -------------------------------------------------------------
+  const cols = [
+    { en: "No.", ar: "م", w: 60, key: "n", align: "center" },
+    { en: "Description", ar: "الوصف", w: 380, key: "description" },
+    { en: "Qty", ar: "الكمية", w: 80, key: "qty", align: "center" },
+    { en: "Unit Price", ar: "سعر الوحدة", w: 140, key: "unit", align: "right" },
+    { en: "Taxable Amount", ar: "المبلغ الخاضع", w: 150, key: "net", align: "right" },
+    { en: `VAT ${inv.vatRate}%`, ar: "الضريبة", w: 120, key: "vat", align: "right" },
+    { en: `Total (${inv.currency})`, ar: "الإجمالي", w: 150, key: "gross", align: "right" },
   ];
-  const notesLines = inv.notes ? wrap(p.g, inv.notes, R - L - 48, 22) : [];
-  const need = 40 + totals.length * 60 + (notesLines.length ? 70 + notesLines.length * 34 : 0);
-  if (y + need > H - M - 80) { p = newPage(); pages.push(p); y = M; }
+  let cx = L; for (const c of cols) { c.x = cx; cx += c.w; }
+  const header = (pg, yy) => {
+    rect(pg.g, L, yy, CW, 66, { fill: INK });
+    for (const c of cols) {
+      text(pg.g, c.en, c.x + c.w / 2, yy + 28, { size: 15, weight: 600, color: "#fff", align: "center", dir: "ltr" });
+      text(pg.g, c.ar, c.x + c.w / 2, yy + 52, { size: 15, color: "#d9d3ce", align: "center", dir: "rtl" });
+    }
+    return yy + 66;
+  };
+  y = header(p, y);
+  let tableTop = y;
+  const closeGrid = (pg, top, bottom) => {
+    pg.g.fillStyle = RULE;
+    for (const c of cols.slice(1)) pg.g.fillRect(c.x, top, 1.5, bottom - top);
+    pg.g.fillRect(L, top, 1.5, bottom - top); pg.g.fillRect(R - 1.5, top, 1.5, bottom - top);
+  };
+  const descCol = cols[1];
+  inv.items.forEach((it, i) => {
+    const lines = wrap(p.g, it.description, descCol.w - 28, 19);
+    const h = Math.max(58, 26 + lines.length * 30);
+    if (y + h > H - M - 120) { closeGrid(p, tableTop, y); p = newPage(); pages.push(p); y = header(p, M); tableTop = y; }
+    const base = y + 37;
+    const vals = { n: String(i + 1), qty: String(it.qty), unit: money(it.unitPrice), net: money(it.net ?? it.amount), vat: money(it.vat ?? 0), gross: money(it.gross ?? it.amount) };
+    for (const c of cols) {
+      if (c.key === "description") {
+        const ar = isAr(it.description);
+        lines.forEach((s, k) => text(p.g, s, ar ? c.x + c.w - 14 : c.x + 14, base + k * 30, { size: 19, align: ar ? "right" : "left" }));
+      } else {
+        const x = c.align === "center" ? c.x + c.w / 2 : c.x + c.w - 14;
+        text(p.g, vals[c.key], x, base, { size: 18, weight: c.key === "gross" ? 600 : 400, align: c.align, dir: "ltr" });
+      }
+    }
+    y += h; hline(p.g, L, R, y - 1.5);
+  });
+  closeGrid(p, tableTop, y);
+
+  // ---- amount in words (left) and totals (right) -------------------------
+  const notesLines = inv.notes ? wrap(p.g, inv.notes, CW - 2 * pad, 18) : [];
+  const bank = [["Bank", "البنك", co.bankName], ["Account Name", "اسم الحساب", co.accountName], ["IBAN", "رقم الآيبان", co.iban]].filter((r) => r[2]);
+  // exactly what follows the table: totals, bank, notes, then room for the signature lines
+  const need = 30 + 166 + 34 + (bank.length ? 62 + bank.length * 40 + 24 : 0) + (notesLines.length ? 66 + notesLines.length * 28 + 24 : 0) + 100;
+  if (y + need > H - M - 40) { p = newPage(); pages.push(p); y = M; }
+  const g = p.g;
   y += 30;
-  // the totals block sits on the left: labels right-aligned at its inner edge, amounts at the far left
-  const tx = L + 600;
-  for (const [k, extra, v, big] of totals) {
-    if (big) { p.g.fillStyle = ACCENT; p.g.fillRect(L, y, tx - L + 20, 64); }
-    const o = { size: big ? 26 : 22, weight: big ? 700 : 400, color: big ? "#fff" : MUTED };
-    if (extra) labelled(p.g, k, extra, tx, y + 42, o); else text(p.g, k, tx, y + 42, o);
-    text(p.g, v, L + 20, y + 42, { size: big ? 30 : 24, weight: 700, color: big ? "#fff" : INK, align: "left", dir: "ltr" });
-    if (!big) { p.g.fillStyle = LINE; p.g.fillRect(L, y + 58, tx - L + 20, 1); }
-    y += big ? 80 : 60;
+  const tw = 470, tx = R - tw, lw = CW - tw - gap;
+  const totals = [
+    ["Subtotal (excl. VAT)", "المجموع غير شامل الضريبة", money(inv.subtotal), false],
+    [`VAT ${inv.vatRate}%`, "ضريبة القيمة المضافة", money(inv.vat), false],
+    [`Total Amount (${inv.currency})`, "الإجمالي المستحق", money(inv.total), true],
+  ];
+  let ty = y;
+  for (const [en, ar, v, big] of totals) {
+    const h = big ? 62 : 52;
+    rect(g, tx, ty, tw, h, big ? { fill: INK } : { stroke: RULE });
+    const col = big ? "#fff" : MUTED;
+    text(g, en, tx + 16, ty + (big ? 27 : 23), { size: big ? 17 : 15, weight: big ? 600 : 400, color: col });
+    text(g, ar, tx + 16, ty + (big ? 51 : 44), { size: big ? 16 : 14, color: big ? "#d9d3ce" : MUTED, align: "left", dir: "rtl" });
+    text(g, v, R - 16, ty + (big ? 40 : 34), { size: big ? 26 : 20, weight: 700, color: big ? "#fff" : INK, align: "right", dir: "ltr" });
+    ty += h - (big ? 0 : 1.5);
+  }
+  // amount in words
+  rect(g, L, y, lw, ty - y, { stroke: RULE });
+  bi(g, "Amount in Words", "المبلغ بالحروف", L + pad, L + lw - pad, y + 32, { size: 16, weight: 600, color: MUTED });
+  wrap(g, amountInWords(inv.total, inv.currency), lw - 2 * pad, 19, 600).forEach((s, k) => text(g, s, L + pad, y + 72 + k * 28, { size: 19, weight: 600, color: INK }));
+  y = ty + 34;
+
+  const section = (en, ar, h) => { rect(g, L, y, CW, h, { stroke: RULE }); rect(g, L, y, CW, 44, { fill: SOFT }); bi(g, en, ar, L + pad, R - pad, y + 30, { size: 17, weight: 600, color: INK }); };
+  if (bank.length) {
+    const h = 44 + 18 + bank.length * 40;
+    section("Bank Details", "بيانات التحويل البنكي", h);
+    bank.forEach(([en, ar, v], k) => {
+      const by = y + 44 + 40 + k * 40;
+      text(g, en, L + pad, by, { size: 16, color: MUTED }); text(g, ar, R - pad, by, { size: 16, color: MUTED, align: "right" });
+      text(g, v, W / 2, by, { size: 19, weight: 600, align: "center", dir: isAr(v) ? "rtl" : "ltr" });
+    });
+    y += h + 24;
   }
   if (notesLines.length) {
-    y += 20;
-    text(p.g, "ملاحظات", R, y + 24, { size: 22, weight: 600, color: ACCENT });
-    notesLines.forEach((s, k) => text(p.g, s, R, y + 64 + k * 34, { size: 22, color: MUTED }));
+    const h = 44 + 22 + notesLines.length * 28;
+    section("Notes & Terms", "ملاحظات وشروط", h);
+    const ar = isAr(inv.notes);
+    notesLines.forEach((s, k) => text(g, s, ar ? R - pad : L + pad, y + 44 + 38 + k * 28, { size: 18, color: TXT, align: ar ? "right" : "left" }));
+    y += h + 24;
   }
 
-  // footer on every page
+  // ---- signature and stamp -----------------------------------------------
+  const sy = Math.max(y + 60, H - M - 150);
+  for (const [x, en, ar] of [[L, "Authorized Signature", "التوقيع المعتمد"], [R - 360, "Company Stamp", "ختم الشركة"]]) {
+    hline(g, x, x + 360, sy, TXT, 1.5);
+    bi(g, en, ar, x, x + 360, sy + 30, { size: 16, color: MUTED });
+  }
+
+  // ---- footer on every page ---------------------------------------------
+  const foot = [co.name, co.phone, co.email, co.website].filter(Boolean).join("   ·   ");
   pages.forEach((pg, i) => {
-    pg.g.fillStyle = LINE; pg.g.fillRect(L, H - M - 40, R - L, 2);
-    text(pg.g, `شكرًا لتعاملكم مع ${co.name || "Loop"}`, R, H - M, { size: 20, color: MUTED });
-    text(pg.g, `${inv.number} · ${i + 1}/${pages.length}`, L, H - M, { size: 20, color: MUTED, align: "left", dir: "ltr" });
+    hline(pg.g, L, R, H - M - 30, RULE, 1.5);
+    text(pg.g, foot, L, H - M, { size: 15, color: MUTED, dir: "ltr" });
+    text(pg.g, `${inv.titleEn} ${inv.number}  ·  Page ${i + 1} of ${pages.length}`, R, H - M, { size: 15, color: MUTED, align: "right", dir: "ltr" });
   });
   return pages.map((pg) => pg.c);
 }
