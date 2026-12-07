@@ -2475,6 +2475,7 @@ const OPEN_PATHS = new Set([
   telegram.WEBHOOK_PATH,     // guarded by its own secret-token header
   "/auth/outlook/callback",  // Microsoft redirects here; it only accepts a valid OAuth code
   "/assets/logo.png", "/privacy",
+  "/assets/fonts/tajawal/tajawal-regular.ttf", "/assets/fonts/tajawal/tajawal-medium.ttf", "/assets/fonts/tajawal/tajawal-bold.ttf", // the invoice font, nothing private
   "/sw.js",                  // the push service worker: no data in it, and browsers refetch it on their own
 ]);
 
@@ -2863,6 +2864,13 @@ app.get("/api/invoices/:id", (req, res) => {
   const inv = (store.invoices || []).find((x) => x.id === req.params.id);
   if (!inv) return res.status(404).json({ error: "الفاتورة غير موجودة." });
   res.json(inv);
+});
+// Tajawal, the invoice's font (SIL Open Font License, public/fonts/tajawal/OFL.txt): only these three files.
+const INVOICE_FONTS = new Set(["Tajawal-Regular.ttf", "Tajawal-Medium.ttf", "Tajawal-Bold.ttf"]);
+app.get("/assets/fonts/tajawal/:file", (req, res) => {
+  if (!INVOICE_FONTS.has(req.params.file)) return res.status(404).end();
+  res.set("Cache-Control", "public, max-age=2592000");
+  res.type("font/ttf").sendFile(path.join(__dirname, "public", "fonts", "tajawal", req.params.file));
 });
 app.get("/invoices/:id", sendPage(path.join(__dirname, "public", "invoice.html"), "ملف public/invoice.html غير موجود في المستودع."));
 
