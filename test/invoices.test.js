@@ -11,7 +11,7 @@ test("the owner's invoice: number 0002, Loop's TRN, VAT 5% on top", () => {
   assert.equal(errors, undefined);
   assert.deepEqual([invoice.number, invoice.date, invoice.title, invoice.titleEn, invoice.company.trn], ["0002", "2026-12-07", "فاتورة ضريبية", "Tax Invoice", "104827648700001"]);
   assert.deepEqual([invoice.subtotal, invoice.vat, invoice.total, invoice.currency], [2500, 125, 2625, "AED"]);
-  assert.deepEqual(invoice.items, [{ description: "تذاكر سباق الفورمولا 1 — يوم الأحد", qty: 2, unitPrice: 1250, amount: 2500 }]);
+  assert.deepEqual(invoice.items, [{ description: "تذاكر سباق الفورمولا 1 — يوم الأحد", qty: 2, unitPrice: 1250, amount: 2500, net: 2500, vat: 125, gross: 2625 }]);
   assert.match(invoice.id, /^[0-9a-f]{24}$/);
 });
 
@@ -33,6 +33,10 @@ test("invariant: subtotal + VAT = total, to the fils, and lines add up, for many
     const lines = invoice.items.reduce((s, l) => s + f(l.amount), 0);
     assert.equal(invoice.pricesIncludeVat ? f(invoice.total) : f(invoice.subtotal), lines, `case ${k}`);
     assert.ok(invoice.vat >= 0);
+    // each line: net + VAT = gross, and the lines add up to the invoice
+    for (const l of invoice.items) assert.equal(f(l.net) + f(l.vat), f(l.gross), `case ${k} line`);
+    assert.equal(invoice.items.reduce((s, l) => s + f(l.vat), 0), f(invoice.vat), `case ${k} vat`);
+    assert.equal(invoice.items.reduce((s, l) => s + f(l.gross), 0), f(invoice.total), `case ${k} total`);
   }
 });
 
@@ -52,4 +56,6 @@ test("numbers continue on their own; the saved company TRN is used when none is 
   const { invoice } = buildInvoice(base(), { now: NOW, nextSeq: 3, company: { trn: "104827648700001" } });
   assert.deepEqual([invoice.number, invoice.company.trn, invoice.company.name], ["0003", "104827648700001", "Loop Travel & Tourism"]);
   assert.deepEqual(INVOICE_TOOL.input_schema.required, ["customer", "items"]);
+  const withBank = buildInvoice(base({ company: { iban: " AE070331234567890123456 ", address: "أبوظبي", bankName: "" } }), { now: NOW, company: { trn: "104827648700001", email: "info@loop.ae" } }).invoice.company;
+  assert.deepEqual([withBank.iban, withBank.address, withBank.email, withBank.bankName, withBank.trn], ["AE070331234567890123456", "أبوظبي", "info@loop.ae", undefined, "104827648700001"]);
 });

@@ -53,14 +53,25 @@ function buildInvoice(input = {}, { company = {}, existingNumbers = [], nextSeq 
   if (!input.replace && existingNumbers.includes(number)) errors.push(`رقم الفاتورة ${number} مستخدم في فاتورة سابقة. اختر رقم ثاني، أو اطلب استبدال الفاتورة السابقة.`);
   if (errors.length) return { errors };
 
-  // VAT on the whole invoice, in fils, so subtotal + VAT = total exactly.
-  const sum = lines.reduce((s, l) => s + l.amountFils, 0);
+  // VAT per line (a tax invoice shows it per line), in fils, and the invoice
+  // totals are the sums of the lines — so net + VAT = gross on every line and
+  // subtotal + VAT = total exactly.
   const inclusive = input.pricesIncludeVat === true;
-  const vatFils = inclusive ? Math.round((sum * vatRate) / (100 + vatRate)) : Math.round((sum * vatRate) / 100);
-  const subtotalFils = inclusive ? sum - vatFils : sum;
+  for (const l of lines) {
+    l.vatFils = inclusive ? Math.round((l.amountFils * vatRate) / (100 + vatRate)) : Math.round((l.amountFils * vatRate) / 100);
+    l.netFils = inclusive ? l.amountFils - l.vatFils : l.amountFils;
+    l.grossFils = l.netFils + l.vatFils;
+  }
+  const subtotalFils = lines.reduce((s, l) => s + l.netFils, 0);
+  const vatFils = lines.reduce((s, l) => s + l.vatFils, 0);
   const totalFils = subtotalFils + vatFils;
 
-  const co = { ...DEFAULT_COMPANY, ...company, trn: companyTrn || "" };
+  const details = {};
+  for (const k of ["address", "email", "website", "bankName", "accountName", "iban"]) {
+    const v = String(input.company?.[k] ?? "").trim();
+    if (v) details[k] = v;
+  }
+  const co = { ...DEFAULT_COMPANY, ...company, ...details, trn: companyTrn || "" };
   return {
     invoice: {
       id: crypto.randomBytes(12).toString("hex"),
@@ -70,7 +81,7 @@ function buildInvoice(input = {}, { company = {}, existingNumbers = [], nextSeq 
       titleEn: co.trn && vatRate > 0 ? "Tax Invoice" : "Invoice",
       company: co,
       customer: { name: custName, phone: String(customer.phone || "").trim(), email: String(customer.email || "").trim(), trn: custTrn },
-      items: lines.map((l) => ({ description: l.description, qty: l.qty, unitPrice: aed(l.unitFils), amount: aed(l.amountFils) })),
+      items: lines.map((l) => ({ description: l.description, qty: l.qty, unitPrice: aed(l.unitFils), amount: aed(l.amountFils), net: aed(l.netFils), vat: aed(l.vatFils), gross: aed(l.grossFils) })),
       currency: String(input.currency || "AED").toUpperCase(),
       vatRate,
       pricesIncludeVat: inclusive,
@@ -117,6 +128,18 @@ const INVOICE_TOOL = {
       vatRate: { type: "number", description: "نسبة ضريبة القيمة المضافة. افتراضي 5. ضع 0 إن قال نواف بدون ضريبة." },
       pricesIncludeVat: { type: "boolean", description: "true إن كانت الأسعار المذكورة شاملة الضريبة. افتراضي false (تُضاف الضريبة فوقها)." },
       companyTrn: { type: "string", description: "الرقم الضريبي لشركة Loop (15 رقم) إن ذكره نواف — يُحفظ للفواتير القادمة." },
+      company: {
+        type: "object",
+        description: "بيانات شركة Loop التي تظهر في رأس الفاتورة وأسفلها، إن ذكرها نواف — تُحفظ للفواتير القادمة. لا تخترع أيًا منها.",
+        properties: {
+          address: { type: "string", description: "عنوان الشركة (المدينة، المبنى…)." },
+          email: { type: "string" },
+          website: { type: "string" },
+          bankName: { type: "string", description: "اسم البنك لتحويل المبلغ." },
+          accountName: { type: "string", description: "اسم صاحب الحساب البنكي." },
+          iban: { type: "string", description: "رقم IBAN." },
+        },
+      },
       notes: { type: "string", description: "ملاحظات تظهر أسفل الفاتورة (شروط الدفع، الحساب البنكي…)." },
       replace: { type: "boolean", description: "true فقط إن طلب نواف استبدال فاتورة سابقة بنفس الرقم." },
     },
