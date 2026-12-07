@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فاتورة — Loop</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap">
+<style>
+  :root { --bg: #0e0f14; --card: #171922; --text: #f1f1f4; --muted: #a3a6b4; --accent: #8b7cf6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: "IBM Plex Sans Arabic", -apple-system, system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; gap: 10px; align-items: center; padding: 12px 16px; background: rgba(14,15,20,.92); backdrop-filter: blur(10px); border-bottom: 1px solid rgba(255,255,255,.08); }
+  header h1 { font-size: 16px; margin: 0; flex: 1; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; }
+  .primary { background: var(--accent); color: #fff; }
+  .ghost { background: rgba(255,255,255,.08); color: var(--text); }
+  main { padding: 16px; display: flex; flex-direction: column; gap: 16px; align-items: center; }
+  main img { width: 100%; max-width: 820px; border-radius: 6px; box-shadow: 0 6px 30px rgba(0,0,0,.4); background: #fff; }
+  .msg { color: var(--muted); padding: 40px 16px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="head">الفاتورة</h1>
+  <button class="ghost" id="share" hidden>مشاركة</button>
+  <button class="primary" id="download" disabled>تحميل PDF</button>
+</header>
+<main id="pages"><div class="msg">جاري تجهيز الفاتورة…</div></main>
+<script>
+// The invoice is drawn on canvases (one per A4 page, 150 dpi) with the phone's
+// own text engine, so Arabic is shaped correctly, then each page is wrapped as
+// a JPEG in a small PDF written here — no PDF library needed.
+const W = 1240, H = 1754, M = 90;                      // A4 at 150 dpi, margin
+const FONT = '"IBM Plex Sans Arabic", -apple-system, "Geeza Pro", "DejaVu Sans", sans-serif';
+const INK = "#1b1b22", MUTED = "#6b6f7d", LINE = "#e4e2ea", ACCENT = "#5b4bd6", TINT = "#f3f1fd";
+const money = (n) => Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function newPage() {
+  const c = document.createElement("canvas"); c.width = W; c.height = H;
+  const g = c.getContext("2d"); g.fillStyle = "#fff"; g.fillRect(0, 0, W, H);
+  g.direction = "rtl"; g.textBaseline = "alphabetic";
+  return { c, g };
+}
+function text(g, s, x, y, { size = 24, weight = 400, color = INK, align = "right", dir = "rtl" } = {}) {
+  g.font = `${weight} ${size}px ${FONT}`; g.fillStyle = color; g.textAlign = align; g.direction = dir;
+  g.fillText(String(s ?? ""), x, y);
+}
+// An Arabic label, then a value written left-to-right (a phone number, a TRN,
+// "5%") just to its left — drawn apart so the bidi rules cannot reverse it.
+function labelled(g, label, value, xRight, y, { size = 22, weight = 400, color = MUTED, valueWeight = weight, valueColor = color } = {}) {
+  text(g, label, xRight, y, { size, weight, color });
+  g.font = `${weight} ${size}px ${FONT}`;
+  const w = g.measureText(label).width;
+  text(g, value, xRight - w - 10, y, { size, weight: valueWeight, color: valueColor, align: "right", dir: "ltr" });
+}
+function wrap(g, s, maxW, size, weight = 400) {
+  g.font = `${weight} ${size}px ${FONT}`;
+  const words = String(s || "").split(/\s+/); const lines = []; let cur = "";
+  for (const w of words) {
+    const t = cur ? cur + " " + w : w;
+    if (g.measureText(t).width <= maxW || !cur) cur = t; else { lines.push(cur); cur = w; }
+  }
+  if (cur) lines.push(cur);
+  return lines.length ? lines : [""];
+}
+function loadImage(src) {
+  return new Promise((ok) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => ok(null); i.src = src; });
+}
+
+async function draw(inv) {
+  try { await document.fonts.load(`700 30px "IBM Plex Sans Arabic"`); await document.fonts.load(`400 24px "IBM Plex Sans Arabic"`); } catch {}
+  const logo = await loadImage("/assets/logo.png");
+  const pages = [];
+  let p = newPage(); pages.push(p);
+  const R = W - M, L = M;
+  let y = M;
+
+  // header: title on the right, logo on the left
+  text(p.g, inv.title, R, y + 46, { size: 48, weight: 700 });
+  text(p.g, inv.titleEn, R, y + 88, { size: 24, color: MUTED, dir: "ltr" });
+  if (logo) { const h = 90, w = (logo.width / logo.height) * h; p.g.drawImage(logo, L, y, Math.min(w, 360), h); }
+  y += 130;
+  p.g.fillStyle = ACCENT; p.g.fillRect(L, y, R - L, 4); y += 50;
+
+  // seller (right) and invoice details (left)
+  const co = inv.company || {};
+  let ys = y;
+  text(p.g, co.nameAr, R, ys + 30, { size: 30, weight: 700 }); ys += 44;
+  text(p.g, co.name, R, ys + 22, { size: 22, color: MUTED, dir: "ltr" }); ys += 36;
+  if (co.trn) { labelled(p.g, "الرقم الضريبي (TRN):", co.trn, R, ys + 22, { weight: 600, color: INK }); ys += 36; }
+  if (co.phone) { labelled(p.g, "هاتف:", co.phone, R, ys + 22); ys += 36; }
+  if (co.country) { text(p.g, co.country, R, ys + 22, { size: 22, color: MUTED }); ys += 36; }
+  const meta = [["رقم الفاتورة", inv.number], ["التاريخ", inv.date], ["العملة", inv.currency]];
+  let ym = y;
+  for (const [k, v] of meta) {
+    text(p.g, k, L + 400, ym + 24, { size: 22, color: MUTED });
+    text(p.g, v, L, ym + 24, { size: 24, weight: 700, align: "left", dir: "ltr" });
+    ym += 42;
+  }
+  y = Math.max(ys, ym) + 30;
+
+  // customer box
+  const cu = inv.customer || {};
+  const cuLines = [[null, cu.name], cu.phone && ["هاتف:", cu.phone], cu.email && ["البريد:", cu.email], cu.trn && ["الرقم الضريبي (TRN):", cu.trn]].filter(Boolean);
+  const boxH = 64 + cuLines.length * 38;
+  p.g.fillStyle = TINT; p.g.fillRect(L, y, R - L, boxH);
+  text(p.g, "فاتورة إلى", R - 24, y + 40, { size: 20, weight: 600, color: ACCENT });
+  cuLines.forEach(([k, v], i) => (k ? labelled(p.g, k, v, R - 24, y + 80 + i * 38) : text(p.g, v, R - 24, y + 80 + i * 38, { size: 28, weight: 700 })));
+  y += boxH + 40;
+
+  // items table — columns from the right: #, description, qty, unit price, amount
+  const col = { n: R - 10, desc: R - 70, qty: L + 470, unit: L + 300, amt: L + 10 };
+  const descW = (R - 70) - (L + 520);
+  const head = (pg, yy) => {
+    pg.g.fillStyle = INK; pg.g.fillRect(L, yy, R - L, 56);
+    const o = { size: 22, weight: 600, color: "#fff" };
+    text(pg.g, "#", col.n, yy + 37, o); text(pg.g, "الوصف", col.desc, yy + 37, o);
+    text(pg.g, "الكمية", col.qty, yy + 37, { ...o, align: "center" });
+    text(pg.g, "سعر الوحدة", col.unit, yy + 37, { ...o, align: "center" });
+    text(pg.g, "المبلغ", col.amt, yy + 37, { ...o, align: "left" });
+    return yy + 56;
+  };
+  y = head(p, y);
+  inv.items.forEach((it, i) => {
+    const lines = wrap(p.g, it.description, descW, 24);
+    const rowH = 28 + lines.length * 36;
+    if (y + rowH > H - M - 80) { p = newPage(); pages.push(p); y = head(p, M); }
+    if (i % 2) { p.g.fillStyle = "#fafafc"; p.g.fillRect(L, y, R - L, rowH); }
+    text(p.g, i + 1, col.n, y + 46, { size: 22, color: MUTED });
+    lines.forEach((s, k) => text(p.g, s, col.desc, y + 46 + k * 36, { size: 24 }));
+    text(p.g, it.qty, col.qty, y + 46, { size: 24, align: "center", dir: "ltr" });
+    text(p.g, money(it.unitPrice), col.unit, y + 46, { size: 24, align: "center", dir: "ltr" });
+    text(p.g, money(it.amount), col.amt, y + 46, { size: 24, weight: 600, align: "left", dir: "ltr" });
+    y += rowH;
+    p.g.fillStyle = LINE; p.g.fillRect(L, y - 2, R - L, 2);
+  });
+
+  // totals
+  const totals = [
+    [inv.pricesIncludeVat ? "المجموع قبل الضريبة" : "المجموع", "", money(inv.subtotal), false],
+    ["ضريبة القيمة المضافة", `${inv.vatRate}%`, money(inv.vat), false],
+    ["الإجمالي", inv.currency, money(inv.total), true],
+  ];
+  const notesLines = inv.notes ? wrap(p.g, inv.notes, R - L - 48, 22) : [];
+  const need = 40 + totals.length * 60 + (notesLines.length ? 70 + notesLines.length * 34 : 0);
+  if (y + need > H - M - 80) { p = newPage(); pages.push(p); y = M; }
+  y += 30;
+  // the totals block sits on the left: labels right-aligned at its inner edge, amounts at the far left
+  const tx = L + 600;
+  for (const [k, extra, v, big] of totals) {
+    if (big) { p.g.fillStyle = ACCENT; p.g.fillRect(L, y, tx - L + 20, 64); }
+    const o = { size: big ? 26 : 22, weight: big ? 700 : 400, color: big ? "#fff" : MUTED };
+    if (extra) labelled(p.g, k, extra, tx, y + 42, o); else text(p.g, k, tx, y + 42, o);
+    text(p.g, v, L + 20, y + 42, { size: big ? 30 : 24, weight: 700, color: big ? "#fff" : INK, align: "left", dir: "ltr" });
+    if (!big) { p.g.fillStyle = LINE; p.g.fillRect(L, y + 58, tx - L + 20, 1); }
+    y += big ? 80 : 60;
+  }
+  if (notesLines.length) {
+    y += 20;
+    text(p.g, "ملاحظات", R, y + 24, { size: 22, weight: 600, color: ACCENT });
+    notesLines.forEach((s, k) => text(p.g, s, R, y + 64 + k * 34, { size: 22, color: MUTED }));
+  }
+
+  // footer on every page
+  pages.forEach((pg, i) => {
+    pg.g.fillStyle = LINE; pg.g.fillRect(L, H - M - 40, R - L, 2);
+    text(pg.g, `شكرًا لتعاملكم مع ${co.name || "Loop"}`, R, H - M, { size: 20, color: MUTED });
+    text(pg.g, `${inv.number} · ${i + 1}/${pages.length}`, L, H - M, { size: 20, color: MUTED, align: "left", dir: "ltr" });
+  });
+  return pages.map((pg) => pg.c);
+}
+
+// ---- a minimal PDF: one JPEG image filling each A4 page --------------------
+function pdfFromJpegs(jpegs) {
+  const enc = new TextEncoder(); const parts = []; const offsets = []; let len = 0;
+  const push = (x) => { const b = typeof x === "string" ? enc.encode(x) : x; parts.push(b); len += b.length; };
+  const obj = (n, body) => { offsets[n] = len; push(`${n} 0 obj\n`); body(); push("\nendobj\n"); };
+  const n = jpegs.length, PW = 595.28, PH = 841.89;
+  push("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+  const kids = jpegs.map((_, i) => `${3 + i * 3} 0 R`).join(" ");
+  obj(1, () => push("<< /Type /Catalog /Pages 2 0 R >>"));
+  obj(2, () => push(`<< /Type /Pages /Kids [${kids}] /Count ${n} >>`));
+  jpegs.forEach((j, i) => {
+    const page = 3 + i * 3, img = page + 1, content = page + 2;
+    obj(page, () => push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${PW} ${PH}] /Resources << /XObject << /Im0 ${img} 0 R >> >> /Contents ${content} 0 R >>`));
+    obj(img, () => { push(`<< /Type /XObject /Subtype /Image /Width ${j.w} /Height ${j.h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${j.bytes.length} >>\nstream\n`); push(j.bytes); push("\nendstream"); });
+    const cs = `q ${PW} 0 0 ${PH} 0 0 cm /Im0 Do Q`;
+    obj(content, () => push(`<< /Length ${cs.length} >>\nstream\n${cs}\nendstream`));
+  });
+  const xref = len, count = 3 + n * 3;
+  let x = `xref\n0 ${count}\n0000000000 65535 f \n`;
+  for (let i = 1; i < count; i++) x += String(offsets[i]).padStart(10, "0") + " 00000 n \n";
+  push(x + `trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+  return new Blob(parts, { type: "application/pdf" });
+}
+const jpegOf = (c) => new Promise((ok) => c.toBlob(async (b) => ok({ w: c.width, h: c.height, bytes: new Uint8Array(await b.arrayBuffer()) }), "image/jpeg", 0.92));
+
+(async () => {
+  const id = location.pathname.split("/").filter(Boolean).pop();
+  const box = document.getElementById("pages");
+  let inv;
+  try {
+    const r = await fetch(`/api/invoices/${encodeURIComponent(id)}`, { credentials: "same-origin" });
+    if (r.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return; }
+    inv = await r.json();
+    if (!r.ok) throw new Error(inv.error || "تعذّر فتح الفاتورة");
+  } catch (e) { box.innerHTML = `<div class="msg">${e.message}</div>`; return; }
+
+  document.title = `فاتورة ${inv.number} — ${inv.customer.name}`;
+  document.getElementById("head").textContent = `فاتورة ${inv.number} — ${inv.customer.name}`;
+  const canvases = await draw(inv);
+  box.innerHTML = "";
+  for (const c of canvases) { const img = new Image(); img.alt = "صفحة الفاتورة"; img.src = c.toDataURL("image/png"); box.appendChild(img); }
+
+  const fileName = `Invoice-${inv.number}.pdf`;
+  const pdf = pdfFromJpegs(await Promise.all(canvases.map(jpegOf)));
+  window.__invoicePdf = pdf; // for the automated check
+  const dl = document.getElementById("download");
+  dl.disabled = false;
+  dl.onclick = () => {
+    const a = document.createElement("a"); a.href = URL.createObjectURL(pdf); a.download = fileName;
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  };
+  const file = new File([pdf], fileName, { type: "application/pdf" });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    const sh = document.getElementById("share"); sh.hidden = false;
+    sh.onclick = () => navigator.share({ files: [file], title: fileName }).catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

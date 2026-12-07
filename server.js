@@ -7,6 +7,7 @@ const path = require("path");
 const Anthropic = require("@anthropic-ai/sdk");
 const telegram = require("./telegram");
 const { isCreditExhausted, friendlyApiError, createCreditAlertGate, CREDIT_MESSAGE } = require("./api-errors");
+const { buildInvoice, INVOICE_TOOL } = require("./invoices");
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -520,6 +521,7 @@ const TOOLS = [
       required: ["destination", "nights"],
     },
   },
+  INVOICE_TOOL,
 ];
 
 
@@ -1286,6 +1288,7 @@ async function runGMCore(userText, displayText, images, opts = {}) {
   let messages = [...trimMessages(store.gmMessages, 16), { role: "user", content: userContent }];
   let finalText = null;
   let consultedAll = [];
+  const invoicesMade = [];
 
   // Today's already-prepared material, so asking "what's the briefing?" from a
   // second device returns what was actually sent this morning instead of
@@ -1349,6 +1352,8 @@ async function runGMCore(userText, displayText, images, opts = {}) {
       let responseText;
       if (WORKSPACE_TOOL_NAMES.has(tu.name)) {
         responseText = await runWorkspaceTool(tu.name, tu.input, "gm");
+      } else if (tu.name === "create_invoice") {
+        responseText = createInvoiceFromTool(tu.input || {}, invoicesMade);
       } else if (tu.name === "get_archived_day") {
         const date = (tu.input?.date || "").trim();
         const day = store.archive?.[date];
@@ -1526,10 +1531,35 @@ async function runGMCore(userText, displayText, images, opts = {}) {
   const reply = finalText || "تم تنفيذ طلبك.";
   const depts = [...new Set(consultedAll)];
   store.gmDisplayLog.push({ role: "user", text: displayText || userText || "📎 صورة", ts: Date.now() });
-  store.gmDisplayLog.push({ role: "gm", text: reply, depts, ts: Date.now() });
+  store.gmDisplayLog.push({ role: "gm", text: reply, depts, ts: Date.now(), ...(invoicesMade.length ? { invoices: invoicesMade } : {}) });
   store.gmDisplayLog = store.gmDisplayLog.slice(-100);
   saveStore(store);
-  return { reply, depts };
+  return { reply, depts, invoices: invoicesMade };
+}
+
+// create_invoice: checked and totalled by plain code (invoices.js), kept in
+// the store, and shown to Nawaf as a button under the GM's reply.
+function createInvoiceFromTool(input, made) {
+  if (!store.invoices) store.invoices = [];
+  const company = store.settings?.company || {};
+  const { invoice, errors } = buildInvoice(input, {
+    company,
+    existingNumbers: store.invoices.map((x) => x.number),
+    nextSeq: (store.invoiceSeq || 0) + 1,
+  });
+  if (errors) return `لم تُنشأ الفاتورة:\n- ${errors.join("\n- ")}`;
+  if (input.replace) store.invoices = store.invoices.filter((x) => x.number !== invoice.number);
+  store.invoices.push(invoice);
+  store.invoices = store.invoices.slice(-500);
+  const n = parseInt(invoice.number, 10);
+  if (Number.isFinite(n) && n > (store.invoiceSeq || 0)) store.invoiceSeq = n;
+  if (invoice.company.trn && invoice.company.trn !== company.trn) {
+    store.settings = store.settings || {};
+    store.settings.company = { ...company, trn: invoice.company.trn };
+  }
+  saveStore(store);
+  made.push({ id: invoice.id, number: invoice.number, customer: invoice.customer.name, total: invoice.total, currency: invoice.currency });
+  return `تم إنشاء ${invoice.title} رقم ${invoice.number} للعميل ${invoice.customer.name}: المجموع ${invoice.subtotal}، الضريبة (${invoice.vatRate}%) ${invoice.vat}، الإجمالي ${invoice.total} ${invoice.currency}${invoice.company.trn ? ` — الرقم الضريبي للشركة ${invoice.company.trn}` : " — بدون رقم ضريبي للشركة"}. زر «فتح الفاتورة / تحميل PDF» يظهر لنواف تحت ردّك تلقائيًا، فلا تكتب رابطًا ولا تقل إنك لا تستطيع إنشاء PDF. اذكر له الأرقام باختصار.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2309,10 +2339,13 @@ async function tgHandleMessage(msg) {
     if (!file && !text) return await telegram.sendMessage("أستقبل النص والصور وملفات PDF. اكتب /help للتفاصيل.");
     const label = file ? (file.mediaType === "application/pdf" ? "📎 ملف PDF" : "📎 صورة") : "";
     const display = [label, text].filter(Boolean).join(" — ") + " (تيليجرام)";
-    const { reply } = await runGM(text, display, file ? [file] : undefined, {
+    const { reply, invoices } = await runGM(text, display, file ? [file] : undefined, {
       onDelegate: (names) => telegram.sendMessage(`⏳ المدير حوّل المهمة إلى: ${names.map(telegram.escapeHtml).join("، ")}`).catch(() => {}),
     });
     await tgSendReply(reply);
+    for (const inv of invoices || []) {
+      await telegram.sendMessage(`🧾 فاتورة ${telegram.escapeHtml(inv.number)} — ${telegram.escapeHtml(inv.customer)}\nافتحها وحمّل الـPDF: ${PUBLIC_URL}/invoices/${inv.id}`);
+    }
   } catch (e) {
     await telegram.sendMessage(`⚠️ تعذّر تنفيذ الطلب: ${telegram.escapeHtml(telegram.redact(e.message).slice(0, 200))}`).catch(() => {});
   } finally { stop(); }
@@ -2822,6 +2855,15 @@ app.delete("/api/payments/:id", (req, res) => {
 // undertaking (needs a headless-browser dependency too heavy for the free
 // tier); this gets the same end result using the browser's own native,
 // already-correct Arabic text rendering.
+// Customer invoices made by the GM: the data (behind the login), and the page
+// that draws it and turns it into a PDF on the phone.
+app.get("/api/invoices/:id", (req, res) => {
+  const inv = (store.invoices || []).find((x) => x.id === req.params.id);
+  if (!inv) return res.status(404).json({ error: "الفاتورة غير موجودة." });
+  res.json(inv);
+});
+app.get("/invoices/:id", sendPage(path.join(__dirname, "public", "invoice.html"), "ملف public/invoice.html غير موجود في المستودع."));
+
 app.get("/api/payments/:id/invoice", (req, res) => {
   const p = (store.payments || []).find((x) => x.id === req.params.id);
   if (!p) return res.status(404).send("الفاتورة غير موجودة.");
