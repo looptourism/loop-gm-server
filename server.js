@@ -8,6 +8,7 @@ const Anthropic = require("@anthropic-ai/sdk");
 const telegram = require("./telegram");
 const { isCreditExhausted, friendlyApiError, createCreditAlertGate, CREDIT_MESSAGE } = require("./api-errors");
 const { buildInvoice, INVOICE_TOOL } = require("./invoices");
+const { addDay, weekSummary } = require("./usage-days");
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -761,6 +762,8 @@ async function analyzeImageForPricing(imageUrl, caption) {
         ],
       }],
     }));
+    const u = res.usage || {};
+    officeAddUsage(agentCtx.getStore()?.id, (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0), u.output_tokens || 0);
     return textOf(res.content) || "تعذر تحليل الصورة.";
   } catch {
     return null;
@@ -1929,13 +1932,38 @@ function officeUsage(id) {
   r.costMonth = (r.monthIn * PRICE_IN_PER_MTOK + r.monthOut * PRICE_OUT_PER_MTOK) / 1e6;
   return r;
 }
+// A call made outside any agent (e.g. reading a competitor's image) is still
+// paid for: it is counted under "other" so the totals match the bill.
+const OTHER_USAGE = { id: "other", name: "أخرى (بدون قسم)" };
 function officeAddUsage(id, tokensIn, tokensOut) {
-  if (!id || !(tokensIn + tokensOut)) return;
+  if (!(tokensIn + tokensOut)) return;
+  id = id || OTHER_USAGE.id;
   const c = officeUsage(id), day = uaeDay(), t = tokensIn + tokensOut;
   officeData().usage[id] = {
     dayKey: day, monthKey: day.slice(0, 7), day: c.day + t, month: c.month + t,
     dayIn: c.dayIn + tokensIn, dayOut: c.dayOut + tokensOut, monthIn: c.monthIn + tokensIn, monthOut: c.monthOut + tokensOut,
+    days: addDay(officeData().usage[id] || {}, day, tokensIn, tokensOut),
   };
+}
+
+// The week's spend, per agent, by plain code: /cost and every Sunday at 9 AM.
+function tgWeeklyCostText() {
+  const usd = (n) => "$" + n.toFixed(n < 1 ? 3 : 2);
+  const w = weekSummary(officeData().usage, [...officeAgents(), OTHER_USAGE], uaeDay(), { inPerM: PRICE_IN_PER_MTOK, outPerM: PRICE_OUT_PER_MTOK });
+  if (!w.rows.length) return `<b>صرف Claude — آخر 7 أيام</b> (${w.from} → ${w.to})\nلا يوجد استهلاك مسجّل في هذه الأيام. (الصرف يوم بيوم يُسجَّل من 10 ديسمبر 2026.)`;
+  const change = w.prevTotal > 0 ? ` (${w.total >= w.prevTotal ? "▲" : "▼"} ${Math.abs(Math.round(((w.total - w.prevTotal) / w.prevTotal) * 100))}% عن الأسبوع اللي قبله)` : "";
+  const top = w.rows[0];
+  const lines = w.rows.map((r) => `• ${telegram.escapeHtml(r.name)}: <b>${usd(r.cost)}</b>${w.total > 0 ? ` — ${Math.round((r.cost / w.total) * 100)}%` : ""}`);
+  const days = w.perDay.map((d) => `${d.day.slice(5)}: ${usd(d.cost)}`).join(" · ");
+  return `<b>💳 صرف Claude — آخر 7 أيام</b> (${w.from} → ${w.to})
+المجموع: <b>${usd(w.total)}</b>${change}
+
+${lines.join("\n")}
+
+أكثر واحد صرف: <b>${telegram.escapeHtml(top.name)}</b>.
+يوم بيوم: ${days}
+
+تقدير من الاستهلاك الفعلي بسعر ${MODEL}؛ الرقم الرسمي في console.anthropic.com ← Cost. مكتب التداول له ميزانية منفصلة في ملخصاته.`;
 }
 
 function shortText(text, n = 90) {
@@ -2162,7 +2190,7 @@ async function runTelegramSelfTest() {
 // ---------------------------------------------------------------------------
 const TG_COMMANDS = [
   { command: "status", description: "حالة كل وكيل الآن" },
-  { command: "cost", description: "تكلفة اليوم وهذا الشهر" },
+  { command: "cost", description: "تكلفة اليوم والشهر وآخر 7 أيام لكل وكيل" },
   { command: "pending", description: "القرارات المعلّقة مع أزرار الموافقة" },
   { command: "brief", description: "تشغيل إحاطة السكرتيرة" },
   { command: "report", description: "تقرير الصباح: السكرتير + المدير العام" },
@@ -2175,7 +2203,7 @@ const TG_HELP = `<b>Loop — المدير العام على تيليجرام</b>
 
 <b>الأوامر</b>
 /status — حالة كل وكيل الآن
-/cost — تكلفة اليوم وهذا الشهر
+/cost — تكلفة اليوم والشهر وآخر 7 أيام لكل وكيل
 /pending — القرارات المعلّقة مع أزرار الموافقة
 /brief — تشغيل إحاطة السكرتيرة
 /report — تقرير الصباح كاملًا (يصلك تلقائيًا ٩ صباحًا)
@@ -2278,6 +2306,11 @@ function tgCostText() {
     day += u.costDay; month += u.costMonth; dayTok += u.day; monthTok += u.month;
     if (u.month) rows.push(`• ${telegram.escapeHtml(a.name)}: اليوم ${usd(u.costDay)} · الشهر ${usd(u.costMonth)}`);
   }
+  {
+    const u = officeUsage(OTHER_USAGE.id);
+    day += u.costDay; month += u.costMonth; dayTok += u.day; monthTok += u.month;
+    if (u.month) rows.push(`• ${OTHER_USAGE.name}: اليوم ${usd(u.costDay)} · الشهر ${usd(u.costMonth)}`);
+  }
   return `<b>تكلفة الوكلاء (Claude)</b>
 اليوم: <b>${usd(day)}</b> (${tok(dayTok)} توكن)
 هذا الشهر: <b>${usd(month)}</b> (${tok(monthTok)} توكن)
@@ -2312,7 +2345,7 @@ async function tgHandleMessage(msg) {
   if (command === "test") return runTelegramSelfTest();
   if (command === "help" || command === "start") return telegram.sendMessage(TG_HELP);
   if (command === "status") return telegram.sendMessage(tgStatusText());
-  if (command === "cost") return telegram.sendMessage(tgCostText());
+  if (command === "cost") { await telegram.sendMessage(tgCostText()); return telegram.sendMessage(tgWeeklyCostText()); }
   if (command === "pending") return tgPending();
   if (command === "brief") {
     const stop = tgTyping();
@@ -3513,6 +3546,10 @@ cron.schedule("0 5 * * *", async () => {
   catch (e) { cronFail("telegram morning report", e); }
   try { const n = await sendTripAlerts(); console.log(`[cron] trip alerts sent: ${n}`); }
   catch (e) { cronFail("trip alerts", e); }
+  // Sunday, the start of the Gulf business week: last week's Claude spend per agent.
+  if (new Date().toLocaleDateString("en-US", { timeZone: "Asia/Dubai", weekday: "short" }) === "Sun" && telegram.enabled) {
+    try { await telegram.sendMessage(tgWeeklyCostText()); } catch (e) { cronFail("weekly cost", e); }
+  }
 });
 
 const PORT = process.env.PORT || 3000;
