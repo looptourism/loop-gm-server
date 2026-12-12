@@ -219,6 +219,10 @@ line.flow-fast{stroke-dasharray:6 6;animation:flow .8s linear infinite}
 .amt small{font-size:11px;color:var(--muted)}
 .total-bar{position:fixed;z-index:19;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 92px);width:calc(100% - 32px);max-width:428px;display:flex;align-items:center;gap:12px;padding:14px 16px;border-radius:22px;border:1px solid var(--line-2);background:rgba(18,19,32,.94);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);box-shadow:0 -8px 30px rgba(0,0,0,.35)}
 .total-bar .amt b{font-size:24px}
+.run{display:block;font-size:11px;color:var(--dim);text-align:left;margin-top:2px}
+.pay-amt{display:flex;flex-direction:column;align-items:flex-end}
+.month-sum{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--dim);padding:0 4px}
+.carry{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:8px 14px;border:1px dashed rgba(255,255,255,.12);border-radius:var(--r-md)}
 .field{display:flex;flex-direction:column;gap:6px}
 .field label{font-size:12px;color:var(--muted)}
 .field input,.field select,.field textarea{height:46px;padding:0 14px;border-radius:14px;border:1px solid var(--line-2);background:var(--surface-2);color:#fff;font-size:15px;outline:none}
@@ -283,6 +287,7 @@ body.chat-on .main .composer-dock{position:static;transform:none;width:100%;max-
 <div id="toastHost" aria-live="polite"></div>
 <input type="file" id="invoiceInput" accept="image/*" multiple class="sr" style="top:0;left:0" tabindex="-1" aria-hidden="true">
 
+<script src="/assets/ledger.js"></script>
 <script>
 /* =========================================================
    1) الأيقونات
@@ -470,7 +475,7 @@ function deriveState(raw,status){
     departments, activity,
     approvals:raw.approvals||[], decided:raw.decided||[],
     briefing, settings:raw.settings||MOCK.settings,
-    payments:raw.payments||[], chat:[],
+    payments:raw.payments||[], ledgerDrafts:raw.ledgerDrafts||[], ledgerReady:raw.ledgerReady!==false, chat:[],
     customers:raw.customers||[], recurringPayments:raw.recurringPayments||[],
     bookings:raw.bookings||[], competitors:raw.competitors||[], priceHistory:raw.priceHistory||[], packages:raw.packages||[], briefingText:db?String(db.text||''):'',
     periodicReports:raw.periodicReports||{weekly:null,monthly:null},
@@ -494,7 +499,7 @@ const API={
       for(const u of images) imgs.push(await dataUrlToBase64(await shrinkImage(u)));
       const jobId=await startJobReq('/api/chat-image',{method:'POST',body:JSON.stringify({message:text||'',images:imgs})});
       const result=await pollJobReq(jobId,300);
-      return {delegations:(result.depts||[]).map(d=>({dept:d,task:'استشارة '+deptMeta(d).name,status:'done'})),reply:result.reply,invoices:result.invoices||[]};
+      return {delegations:(result.depts||[]).map(d=>({dept:d,task:'استشارة '+deptMeta(d).name,status:'done'})),reply:result.reply,invoices:result.invoices||[],ledgerDrafts:result.ledgerDrafts||[]};
     }
     if(images.length){
       const img=await dataUrlToBase64(images[0]);
@@ -506,7 +511,7 @@ const API={
     }
     const jobId=await startJobReq('/api/chat?message='+encodeURIComponent(text||'')+(UI.voiceMode?'&voice=1':''));
     const result=await pollJobReq(jobId,300);
-    return {delegations:(result.depts||[]).map(d=>({dept:d,task:'استشارة '+deptMeta(d).name,status:'done'})),reply:result.reply,invoices:result.invoices||[]};
+    return {delegations:(result.depts||[]).map(d=>({dept:d,task:'استشارة '+deptMeta(d).name,status:'done'})),reply:result.reply,invoices:result.invoices||[],ledgerDrafts:result.ledgerDrafts||[]};
   },
   // مسح فاتورة من شاشة "دفعة جديدة" → نفس أداة القراءة البصرية بالسيرفر
   async scanInvoice(file){
@@ -516,6 +521,7 @@ const API={
   },
   async addPayment(p){ return http('/api/payments',{method:'POST',body:JSON.stringify(p)}); },
   async deletePayment(id){ return http('/api/payments/'+id,{method:'DELETE'}); },
+  async decideLedgerDraft(id,save){ return http('/api/ledger-drafts/'+encodeURIComponent(id)+'/decide',{method:'POST',body:JSON.stringify({decision:save?'save':'dismiss'})}); },
   async decide(id,decision){ return http(`/api/approvals/${id}/decide`,{method:'POST',body:JSON.stringify({decision})}); },
   // لا يوجد مفهوم "إعادة مهمة فاشلة" بالسيرفر الحالي بعد — عملية غير مفعّلة فعليًا
   async retry(){ return {ok:true}; },
@@ -1050,11 +1056,35 @@ function draftCard(p,idx){
    ${p.saved?`<span class="st-done" style="font-size:13px">${ic('check','s16')}تم التسجيل في سجل المدفوعات</span>`:`<div class="row" style="gap:8px"><button class="btn primary grow" data-confirm-draft="${idx}">${ic('check','s16')}تأكيد التسجيل</button><button class="btn" data-edit-draft="${idx}">تعديل</button></div>`}
   </article>`;
 }
+function ledgerDraftCard(d){
+  const pending=(S.ledgerDrafts||[]).some(x=>x.id===d.id), c=CATS[d.cat]||CATS.other;
+  const state=d.saved?`<span class="st-done" style="font-size:13px">${ic('check','s16')}سُجّلت في سجل المدفوعات</span>`
+   :!pending?`<span class="sub" style="font-size:13px">لم تعد بانتظار التأكيد.</span>`
+   :`<div class="row" style="gap:8px"><button class="btn primary grow" data-ld-save="${esc(d.id)}">${ic('check','s16')}تأكيد التسجيل</button><button class="btn" data-ld-dismiss="${esc(d.id)}">تجاهل</button></div>`;
+  return `<article class="deleg" style="border-color:var(--accent-line);background:rgba(255,255,255,.04)" aria-label="دفعة بانتظار تأكيدك">
+   <div class="topbar"><b style="font-size:13px;color:#fff">${esc(d.title)}</b>${amt(d.amount,18)}</div>
+   <div class="kvbox"><div class="kv"><span>الجهة المستفيدة</span><span>${esc(d.payee||'—')}</span></div><div class="kv"><span>الفئة</span><span>${c.label}</span></div><div class="kv"><span>تاريخ الدفع</span><span>${dfmt(d.date)}</span></div><div class="kv"><span>المصدر</span><span>${esc((Ledger.SOURCE_LABELS||{})[d.source]||'—')}</span></div></div>
+   ${state}</article>`;
+}
+async function decideLedgerDraftUI(id,save){
+  try{
+    const r=await API.decideLedgerDraft(id,save);
+    S.ledgerDrafts=(S.ledgerDrafts||[]).filter(x=>x.id!==id);
+    if(r.entry) S.payments=[r.entry,...S.payments.filter(p=>p.id!==r.entry.id)];
+    (S.chat||[]).forEach(m=>(m.ledgerDrafts||[]).forEach(d=>{if(d.id===id&&save)d.saved=true}));
+    toast(save?'تم تسجيل الدفعة':'تم التجاهل');
+  }catch{ toast('تعذّر — حاول بعد دقيقة'); }
+  render(true);
+}
+function bindLedgerDrafts(root){
+  root.querySelectorAll('[data-ld-save]').forEach(b=>b.onclick=()=>{b.disabled=true;decideLedgerDraftUI(b.dataset.ldSave,true)});
+  root.querySelectorAll('[data-ld-dismiss]').forEach(b=>b.onclick=()=>{b.disabled=true;decideLedgerDraftUI(b.dataset.ldDismiss,false)});
+}
 function chatInner(side=false){
   const typing=UI.typing?`<div class="typing"><span aria-hidden="true"><i></i> <i></i> <i></i></span>${esc(UI.typing)}</div>`:'';
   const msgs=S.chat.length?S.chat.map((m,i)=>m.me
     ?`<div class="msg-me">${(()=>{const im=m.images||(m.image?[m.image]:[]);return im.length>1?`<div class="imgs">${im.map((u,i)=>`<img src="${u}" alt="صورة مرفقة ${i+1}">`).join('')}</div>`:im.length?`<img src="${im[0]}" alt="صورة مرفقة">`:''})()}${esc(m.text||'')}</div>`
-    :`<div class="msg-gm"><div class="gm-label"><span class="orb" style="width:20px;height:20px;box-shadow:none"></span>المدير العام</div>${m.delegations?.length?delegCard(m.delegations):''}${m.reply?`<div class="bubble">${esc(m.reply)}</div>`:''}${m.paymentDraft?draftCard(m.paymentDraft,i):''}${(m.invoices||[]).map(invoiceCard).join('')}</div>`).join('')
+    :`<div class="msg-gm"><div class="gm-label"><span class="orb" style="width:20px;height:20px;box-shadow:none"></span>المدير العام</div>${m.delegations?.length?delegCard(m.delegations):''}${m.reply?`<div class="bubble">${esc(m.reply)}</div>`:''}${m.paymentDraft?draftCard(m.paymentDraft,i):''}${(m.ledgerDrafts||[]).map(ledgerDraftCard).join('')}${(m.invoices||[]).map(invoiceCard).join('')}</div>`).join('')
     :`<div class="empty">اكتب طلبك للمدير العام، وهو يوزّعه على الأقسام ويرجع لك بالخلاصة.<br>تقدر كمان ترسل صورة فاتورة وتسجلها المحاسبة.</div>`;
   const working=S.departments.filter(d=>['out','in'].includes(d.state)).length;
   const head=`<div class="chat-head">${side?'':`<a class="icon-btn" href="#home" aria-label="رجوع" style="border:none">${ic('back')}</a>`}${orb(32)}<div class="grow col" style="gap:1px"><h1 class="h1" style="font-size:16px">المدير العام</h1><span class="sub">${UI.voiceMode?'مكالمة صوتية':offline()?'غير متصل':working?`يعمل الآن مع ${working===1?'قسم واحد':working+' أقسام'}`:'متصل · بانتظار طلبك'}</span></div>${SpeechSupported?`<button class="icon-btn" data-voice-mode="${side?'S':''}" aria-label="${UI.voiceMode?'إيقاف المحادثة الصوتية':'بدء محادثة صوتية كاملة'}" style="border:none;${UI.voiceMode?'color:var(--mint)':''}">${ic('speaker')}</button>`:''}</div>`;
@@ -1089,7 +1119,8 @@ function bindChat(root){
     if(UI.voiceMode){ stopVoiceMode(); }
     else { unlockAudio(); unlockSpeech(); UI.voiceMode=true; render(true); startVoiceInput('msg'+b.dataset.voiceMode); }
   });
-  root.querySelectorAll('[data-confirm-draft]').forEach(b=>b.onclick=async()=>{const m=S.chat[+b.dataset.confirmDraft];const p=m.paymentDraft;if(!p.amount){UI.draft={...p};UI.newMode='manual';go('new-payment');return}const saved=await API.addPayment(stripDraft(p));S.payments.unshift(saved);p.saved=true;toast('تم تسجيل الدفعة');render(true)});
+  bindLedgerDrafts(root);
+  root.querySelectorAll('[data-confirm-draft]').forEach(b=>b.onclick=async()=>{const m=S.chat[+b.dataset.confirmDraft];const p=m.paymentDraft;if(!p.amount){UI.draft={...p};UI.newMode='manual';go('new-payment');return}let saved;try{saved=await API.addPayment({...stripDraft(p),source:'scan'})}catch{toast('تعذّر تسجيل الدفعة — لم تُحفظ');return}S.payments.unshift(saved);p.saved=true;toast(saved.warning||'تم تسجيل الدفعة');render(true)});
   root.querySelectorAll('[data-edit-draft]').forEach(b=>b.onclick=()=>{UI.draft={...S.chat[+b.dataset.editDraft].paymentDraft};UI.newMode='manual';go('new-payment')});
   const m=root.querySelector('.msgs'); if(m&&root.id==='sideChat') m.scrollTop=m.scrollHeight;
 }
@@ -1198,26 +1229,36 @@ function viewSettings(){
 
 /* ----- accounting ----- */
 function inPeriod(d){const days=(new Date(iso(0))-new Date(d))/864e5;return UI.period==='1m'?days<=31:UI.period==='3m'?days<=92:UI.period==='1y'?days<=366:true}
+// The totals come from ledger.js (the same code the server and the GM use):
+// the running total after each payment, each month's total and year to date,
+// and what was paid before the chosen period ("مُرحّل").
 function viewAccounting(){
-  const scoped=S.payments.filter(p=>inPeriod(p.date));
-  const list=scoped.filter(p=>UI.payFilter==='all'||p.cat===UI.payFilter).sort((a,b)=>b.date.localeCompare(a.date));
-  const total=list.reduce((s,p)=>s+Number(p.amount),0), all=scoped.reduce((s,p)=>s+Number(p.amount),0)||1;
-  const byCat=Object.keys(CATS).map(k=>[k,scoped.filter(p=>p.cat===k).reduce((s,p)=>s+Number(p.amount),0)]).filter(x=>x[1]>0);
-  const groups={}; list.forEach(p=>{const k=p.date.slice(0,7);(groups[k]=groups[k]||[]).push(p)});
+  const from=Ledger.periodFrom(UI.period,iso(0)), cat=UI.payFilter==='all'?null:UI.payFilter;
+  const all=Ledger.view(S.payments,{from});                 // every category: the distribution bar
+  const v=Ledger.view(S.payments,{from,cat});               // the list, its running total and months
+  const byCat=Object.keys(CATS).map(k=>[k,all.byCat[k]||0]).filter(x=>x[1]>0), allTotal=all.total||1;
+  const rows=v.rows.slice().reverse(), months=v.months.slice().reverse();
   const periodLabel={'1m':'آخر شهر','3m':'آخر 3 أشهر','1y':'آخر سنة','all':'كل الفترات'}[UI.period];
-  const row=p=>{const c=CATS[p.cat]||CATS.other,open=UI.openPay===p.id;return `<div class="pay ${open?'open':''}"><button aria-expanded="${open}" data-pay="${p.id}"><span class="tile" style="background:${c.soft};color:${c.color}">${ic(p.cat in ICONS?p.cat:'other','s18')}</span><span class="grow col" style="gap:2px"><b style="font-size:14px;color:#fff">${esc(p.title)}</b><span class="sub">${c.label} · ${dfmt(p.date,{day:'numeric',month:'long'})}</span></span>${amt(p.amount)}<span class="chev">${ic('down','s16')}</span></button>
-   ${open?`<div class="pay-detail"><div class="kv"><span>تاريخ الدفع</span><span>${dfmt(p.date,{weekday:'long',day:'numeric',month:'long',year:'numeric'})}</span></div><div class="kv"><span>الجهة المستفيدة</span><span>${esc(p.payee||'—')}</span></div><div class="kv"><span>الفئة</span><span>${c.label}</span></div><div class="kv"><span>طريقة الدفع</span><span>${esc(p.method||'—')}</span></div><div class="kv"><span>رقم الفاتورة</span><span class="mono">${esc(p.invoice||'—')}</span></div>
+  const imgOf=p=>p.image||(p.hasImage?`${API_BASE}/api/payments/${encodeURIComponent(p.id)}/image`:'');
+  const row=p=>{const c=CATS[p.cat]||CATS.other,open=UI.openPay===p.id,img=imgOf(p);return `<div class="pay ${open?'open':''}"><button aria-expanded="${open}" data-pay="${p.id}"><span class="tile" style="background:${c.soft};color:${c.color}">${ic(p.cat in ICONS?p.cat:'other','s18')}</span><span class="grow col" style="gap:2px"><b style="font-size:14px;color:#fff">${esc(p.title)}</b><span class="sub">${c.label} · ${dfmt(p.date,{day:'numeric',month:'long'})}</span></span><span class="pay-amt">${amt(p.amount)}<span class="run mono ltr" title="الرصيد التراكمي بعد هذه الدفعة">الرصيد ${fmt(p.running)}</span></span><span class="chev">${ic('down','s16')}</span></button>
+   ${open?`<div class="pay-detail"><div class="kv"><span>تاريخ الدفع</span><span>${dfmt(p.date,{weekday:'long',day:'numeric',month:'long',year:'numeric'})}</span></div><div class="kv"><span>الجهة المستفيدة</span><span>${esc(p.payee||'—')}</span></div><div class="kv"><span>الفئة</span><span>${c.label}</span></div><div class="kv"><span>طريقة الدفع</span><span>${esc(p.method||'—')}</span></div><div class="kv"><span>رقم الفاتورة</span><span class="mono">${esc(p.invoice||'—')}</span></div><div class="kv"><span>الرصيد التراكمي بعدها</span><span class="mono ltr">${fmt(p.running)} د.إ</span></div>${p.source?`<div class="kv"><span>المصدر</span><span>${esc(Ledger.SOURCE_LABELS[p.source]||p.source)}</span></div>`:''}
    ${p.notes?`<div class="col" style="gap:4px;padding:8px 0"><span class="sub" style="font-size:13px">ملاحظات</span><span style="font-size:13px;line-height:1.7">${esc(p.notes)}</span></div>`:''}
-   ${p.image?`<img src="${p.image}" alt="صورة الفاتورة" style="width:100%;border-radius:12px;margin-top:6px">`:''}
+   ${img?`<img src="${img}" alt="صورة الفاتورة" loading="lazy" style="width:100%;border-radius:12px;margin-top:6px">`:''}
    <div class="row" style="gap:8px;margin-top:10px"><a class="btn outline grow" href="${API_BASE}/api/payments/${p.id}/invoice" target="_blank" rel="noopener">${ic('doc','s16')}فاتورة PDF</a><button class="btn outline grow" data-edit-pay="${p.id}">${ic('pen','s16')}تعديل</button><button class="btn danger grow" data-del-pay="${p.id}">${ic('trash','s16')}حذف</button></div></div>`:''}</div>`};
+  const monthBlock=m=>{const ps=rows.filter(p=>p.date.slice(0,7)===m.month);return `<div class="col" style="gap:8px"><div class="sec-head"><h2 class="h2">${dfmt(m.month+'-01',{month:'long',year:'numeric'})}</h2><span class="sub">${m.count} ${m.count===1?'دفعة':'مدفوعات'}</span></div>
+   <div class="month-sum"><span>مجموع الشهر <b class="mono ltr" style="color:#fff">${fmt(m.total)}</b></span><span>منذ بداية ${m.month.slice(0,4)} <b class="mono ltr" style="color:#D9DCE8">${fmt(m.ytd)}</b></span></div>${ps.map(row).join('')}</div>`};
+  const drafts=S.ledgerDrafts||[];
   return `<header class="back-head"><a class="icon-btn" href="#depts" aria-label="رجوع">${ic('back')}</a><div class="grow col" style="gap:1px"><h1 class="h1">المحاسبة</h1><span class="sub">سجل المدفوعات</span></div><a class="btn primary" href="#new-payment" data-new-pay>${ic('plus','s16')}دفعة جديدة</a></header>
+  ${S.ledgerReady===false?`<div class="empty">سجل المدفوعات يتحمّل الآن — التعديلات متوقفة لدقيقة.</div>`:''}
+  ${drafts.length?`<section class="col" style="gap:8px"><div class="sec-head"><h2 class="h2">بانتظار تأكيدك</h2><span class="sub">${drafts.length}</span></div>${drafts.map(ledgerDraftCard).join('')}</section>`:''}
   <section class="card col" style="gap:12px;padding:16px" aria-label="توزيع المصاريف"><div class="topbar"><b style="font-size:13px;color:#fff">توزيع المصاريف</b>
    <label class="sr" for="period">الفترة</label><select id="period" data-period style="height:36px;padding:0 10px;border-radius:10px;border:1px solid var(--line-2);background:var(--bg);color:#D9DCE8;font-size:12px">${[['1m','آخر شهر'],['3m','آخر 3 أشهر'],['1y','آخر سنة'],['all','كل الفترات']].map(([k,l])=>`<option value="${k}" ${UI.period===k?'selected':''}>${l}</option>`).join('')}</select></div>
-   ${byCat.length?`<div class="catbar" aria-hidden="true">${byCat.map(([k,v])=>`<span style="width:${Math.max(v/all*100,1.5)}%;background:${CATS[k].color}"></span>`).join('')}</div><div class="legend">${byCat.map(([k,v])=>`<div><span class="dot" style="border-radius:2px;background:${CATS[k].color}"></span><span class="grow" style="color:#D9DCE8">${CATS[k].label}</span><span class="mono ltr" style="color:#fff">${fmt(v)}</span></div>`).join('')}</div>`:'<span class="sub">لا توجد مدفوعات في هذه الفترة.</span>'}</section>
+   ${byCat.length?`<div class="catbar" aria-hidden="true">${byCat.map(([k,x])=>`<span style="width:${Math.max(x/allTotal*100,1.5)}%;background:${CATS[k].color}"></span>`).join('')}</div><div class="legend">${byCat.map(([k,x])=>`<div><span class="dot" style="border-radius:2px;background:${CATS[k].color}"></span><span class="grow" style="color:#D9DCE8">${CATS[k].label}</span><span class="mono ltr" style="color:#fff">${fmt(x)}</span></div>`).join('')}</div>`:'<span class="sub">لا توجد مدفوعات في هذه الفترة.</span>'}</section>
   <div class="chips">${[['all','الكل'],...Object.keys(CATS).map(k=>[k,CATS[k].label])].map(([k,l])=>`<button class="chip" aria-pressed="${UI.payFilter===k}" data-pfilter="${k}">${l}</button>`).join('')}</div>
-  ${list.length?Object.entries(groups).map(([m,ps])=>`<div class="col" style="gap:8px"><div class="sec-head"><h2 class="h2">${dfmt(m+'-01',{month:'long',year:'numeric'})}</h2><span class="sub">${ps.length} ${ps.length===1?'دفعة':'مدفوعات'}</span></div>${ps.map(row).join('')}</div>`).join('')
+  ${rows.length?months.map(monthBlock).join('')
    :`<div class="empty">ما فيه مدفوعات هنا. سجّل أول دفعة من زر "دفعة جديدة"، أو أرسل صورة الفاتورة للمدير العام.</div>`}
-  <div class="total-bar" role="status" aria-live="polite"><div class="grow col" style="gap:1px"><b style="font-size:14px;color:#fff">المبلغ الإجمالي</b><span class="sub">${list.length} ${list.length===1?'دفعة':'مدفوعات'} · ${periodLabel}${UI.payFilter!=='all'?' · '+CATS[UI.payFilter].label:''}</span></div>${amt(total)}</div>`;
+  ${v.opening?`<div class="carry"><span>مُرحّل من قبل ${periodLabel}</span><span class="mono ltr">${fmt(v.opening)} د.إ</span></div>`:''}
+  <div class="total-bar" role="status" aria-live="polite"><div class="grow col" style="gap:1px"><b style="font-size:14px;color:#fff">المبلغ الإجمالي</b><span class="sub">${v.count} ${v.count===1?'دفعة':'مدفوعات'} · ${periodLabel}${cat?' · '+CATS[cat].label:''}${v.opening?` · الرصيد التراكمي ${fmt(v.closing)}`:''}</span></div>${amt(v.total)}</div>`;
 }
 function viewNewPayment(){
   const d=UI.draft||{cat:'sup',title:'',payee:'',amount:'',date:iso(0),method:'تحويل بنكي',invoice:'',notes:'',flags:[]};
@@ -1385,10 +1426,11 @@ function bind(v,r){
   });
   // accounting
   v.querySelectorAll('[data-pay]').forEach(b=>b.onclick=()=>{UI.openPay=UI.openPay===b.dataset.pay?null:b.dataset.pay;render(true)});
+  bindLedgerDrafts(v);
   v.querySelectorAll('[data-pfilter]').forEach(b=>b.onclick=()=>{UI.payFilter=b.dataset.pfilter;UI.openPay=null;render(true)});
   const per=v.querySelector('[data-period]'); if(per) per.onchange=()=>{UI.period=per.value;render(true)};
   v.querySelectorAll('[data-new-pay]').forEach(a=>a.onclick=()=>{UI.draft=null;UI.scanImg=null;UI.newMode='photo'});
-  v.querySelectorAll('[data-del-pay]').forEach(b=>b.onclick=async()=>{if(!confirm('حذف هذه الدفعة نهائياً؟'))return;await API.deletePayment(b.dataset.delPay);S.payments=S.payments.filter(p=>p.id!==b.dataset.delPay);UI.openPay=null;toast('تم حذف الدفعة');render(true)});
+  v.querySelectorAll('[data-del-pay]').forEach(b=>b.onclick=async()=>{if(!confirm('حذف هذه الدفعة نهائياً؟'))return;try{await API.deletePayment(b.dataset.delPay)}catch{toast('تعذّر حذف الدفعة');return}S.payments=S.payments.filter(p=>p.id!==b.dataset.delPay);UI.openPay=null;toast('تم حذف الدفعة');render(true)});
   v.querySelectorAll('[data-booking]').forEach(b=>b.onclick=()=>{UI.openBooking=UI.openBooking===b.dataset.booking?null:b.dataset.booking;render(true)});
   v.querySelectorAll('[data-doc]').forEach(cb=>cb.onchange=async()=>{
     const [bid,key]=cb.dataset.doc.split(':');
@@ -1436,7 +1478,7 @@ function bind(v,r){
   const pf=v.querySelector('[data-pay-form]');
   if(pf) pf.onsubmit=async e=>{e.preventDefault();collect(v);const d=UI.draft;if(!(+d.amount>0)){toast('أدخل المبلغ');return}
     const p={...stripDraft(d),image:UI.scanImg||d.image||null};
-    if(d.id){try{const up=await http('/api/payments/'+d.id,{method:'PATCH',body:JSON.stringify(p)});Object.assign(S.payments.find(x=>x.id===d.id),up);toast('تم حفظ التعديل')}catch{toast('تعذّر حفظ التعديل');return}} else {const saved=await API.addPayment(p);S.payments.unshift(saved);toast('تم تسجيل الدفعة')}
+    if(d.id){try{const up=await http('/api/payments/'+d.id,{method:'PATCH',body:JSON.stringify(p)});const i=S.payments.findIndex(x=>x.id===d.id);if(i>=0)S.payments[i]=up;toast(up.warning||'تم حفظ التعديل')}catch{toast('تعذّر حفظ التعديل');return}} else {let saved;try{saved=await API.addPayment(p)}catch{toast('تعذّر تسجيل الدفعة — لم تُحفظ');return}S.payments.unshift(saved);toast(saved.warning||'تم تسجيل الدفعة')}
     UI.draft=null;UI.scanImg=null;UI.openPay=null;go('accounting')};
 }
 function collect(v){v.querySelectorAll('[data-f]').forEach(i=>{UI.draft[i.dataset.f]=i.value;UI.draft.flags=(UI.draft.flags||[]).filter(f=>f!==i.dataset.f||!i.value)})}
