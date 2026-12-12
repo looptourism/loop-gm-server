@@ -9,6 +9,8 @@ const telegram = require("./telegram");
 const { isCreditExhausted, friendlyApiError, createCreditAlertGate, CREDIT_MESSAGE } = require("./api-errors");
 const { buildInvoice, INVOICE_TOOL } = require("./invoices");
 const { addDay, weekSummary } = require("./usage-days");
+const Ledger = require("./ledger");
+const { createLedgerStore, parseDataUrl } = require("./ledger-store");
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -105,25 +107,72 @@ const EMPTY_STORE = {
   pushSubscriptions: [], competitors: [...DEFAULT_COMPETITORS],
 };
 
+// Reads the store from Upstash. { ok: true, data } when Upstash answered
+// (data is null only when the key doesn't exist yet), { ok: false } when it
+// couldn't be reached. Those two must never be confused: treating "couldn't
+// reach it" as "nothing saved" would let the next save wipe everything.
 async function loadStoreRemote() {
-  if (!UPSTASH_URL || !UPSTASH_TOKEN) return null;
+  if (!UPSTASH_URL || !UPSTASH_TOKEN) return { ok: true, data: null };
   try {
     const res = await fetchWithTimeout(`${UPSTASH_URL}/get/${STORE_KEY}`, { headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` } });
     const data = await res.json();
-    return data.result ? JSON.parse(data.result) : null;
-  } catch {
-    return null;
+    if (!res.ok || data.error || !("result" in data)) return { ok: false, error: data.error || `HTTP ${res.status}` };
+    return { ok: true, data: data.result ? JSON.parse(data.result) : null };
+  } catch (e) {
+    return { ok: false, error: e.message };
   }
 }
 
+// What goes into the saved store. Once the payments have moved to their own
+// ledger (ledger-store.js), store.payments is only an in-memory copy of it and
+// is left out, so saving the store can never touch the payments.
+function storeForSave(storeObj) {
+  if (!storeObj.ledgerMigrated) return storeObj;
+  const { payments, ...rest } = storeObj;
+  return rest;
+}
+
+// True once the store has been read from Upstash (or there is no Upstash).
+// Until then nothing is written to Upstash: a save made from the empty local
+// copy right after Render wakes the server would replace everything saved.
+let storeLoaded = !UPSTASH_URL || !UPSTASH_TOKEN;
+let pendingRemoteJson = null;
+let remoteSaving = false;
+
+async function flushRemoteSave() {
+  remoteSaving = true;
+  let failures = 0;
+  while (pendingRemoteJson) {
+    const body = pendingRemoteJson;
+    pendingRemoteJson = null;
+    try {
+      const res = await fetchWithTimeout(`${UPSTASH_URL}/set/${STORE_KEY}`, { method: "POST", headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` }, body });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+      failures = 0;
+    } catch (e) {
+      failures += 1;
+      console.error(`[store] save to Upstash failed (${failures}):`, e.message);
+      if (!pendingRemoteJson) pendingRemoteJson = body; // a newer save replaces this one
+      if (failures >= 5) { console.error("[store] giving up on this save after 5 tries"); pendingRemoteJson = null; break; }
+      await new Promise((r) => setTimeout(r, 2000 * failures));
+    }
+  }
+  remoteSaving = false;
+}
+
 function saveStoreRemote(storeObj) {
-  fs.writeFileSync(DATA_FILE, JSON.stringify(storeObj, null, 2), "utf8"); // local fallback
+  const json = JSON.stringify(storeForSave(storeObj));
+  fs.writeFileSync(DATA_FILE, json, "utf8"); // local fallback
   if (!UPSTASH_URL || !UPSTASH_TOKEN) return;
-  fetchWithTimeout(`${UPSTASH_URL}/set/${STORE_KEY}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${UPSTASH_TOKEN}` },
-    body: JSON.stringify(storeObj),
-  }).catch(() => {}); // best-effort; a dropped save just means next call retries with a fuller diff
+  if (!storeLoaded) {
+    console.warn("[store] not saved to Upstash: the saved store hasn't loaded yet");
+    return;
+  }
+  // One save at a time, always the newest: saves can no longer arrive at
+  // Upstash out of order and put an older copy back.
+  pendingRemoteJson = json;
+  if (!remoteSaving) flushRemoteSave();
 }
 
 function loadStoreLocal() {
@@ -148,9 +197,163 @@ function normalizeStore(s) {
   return { ...base, ...s, settings: { ...base.settings, ...(s.settings || {}) } };
 }
 store = normalizeStore(store);
-const storeReady = loadStoreRemote().then((remote) => {
-  if (remote) store = normalizeStore(remote);
+
+// Tries a few times before letting requests through. If Upstash still can't
+// be reached, the server answers from its local copy, keeps writes to Upstash
+// switched off, and keeps trying in the background.
+async function loadStoreWithRetry() {
+  const delays = [0, 1000, 2000, 4000, 8000];
+  for (const d of delays) {
+    if (d) await new Promise((r) => setTimeout(r, d));
+    const r = await loadStoreRemote();
+    if (r.ok) {
+      if (r.data) store = normalizeStore(r.data);
+      storeLoaded = true;
+      return true;
+    }
+    console.error("[store] couldn't read the store from Upstash:", r.error);
+  }
+  return false;
+}
+const storeReady = loadStoreWithRetry().then(async (ok) => {
+  if (!ok) {
+    console.error("[store] Upstash unreachable at startup — writes to Upstash are off until it answers");
+    const timer = setInterval(async () => {
+      const r = await loadStoreRemote();
+      if (!r.ok) return;
+      clearInterval(timer);
+      if (r.data) store = normalizeStore(r.data);
+      storeLoaded = true;
+      console.log("[store] Upstash reachable again; store loaded");
+      loadLedgerWithRetry();
+    }, 60000);
+    return;
+  }
+  await loadLedgerWithRetry();
 });
+
+// ---------------------------------------------------------------------------
+// Payments ledger (سجل المدفوعات). ledger.js does the totals; ledger-store.js
+// keeps the entries in their own Upstash hash. store.payments is an in-memory
+// copy of the ledger, newest first, so the reports and the budget read it as
+// before. Writes go to the ledger first and are awaited.
+// ---------------------------------------------------------------------------
+const ledgerStore = createLedgerStore({ url: UPSTASH_URL, token: UPSTASH_TOKEN, file: path.join(DATA_DIR, "ledger.json") });
+const LEDGER_BACKUP_KEY = "loop-gm-store-backup-before-ledger";
+const MAX_IMAGE_CHARS = 10 * 1024 * 1024;
+let ledgerReady = false;
+
+function setLedgerMirror(entries) {
+  store.payments = entries.slice().sort(Ledger.compareChrono).reverse();
+}
+
+const legacyTime = (p) => Number(/^p(\d{13})/.exec(String(p?.id || ""))?.[1]) || Date.now();
+
+// The first time this version runs, the payments saved inside the big store
+// are copied into the ledger, with a one-time full copy of the store kept
+// first. The big store stops carrying them only once every one of them has
+// been read back from the ledger; until then it keeps them as before.
+async function migrateLegacyPayments(existing) {
+  const legacy = (Array.isArray(store.payments) ? store.payments : []).filter((p) => p && p.id);
+  const have = new Set(existing.map((e) => e.id));
+  const todo = legacy.filter((p) => !have.has(p.id));
+  if (todo.length) {
+    await ledgerStore.backupOnce(LEDGER_BACKUP_KEY, JSON.stringify(store));
+    for (const p of todo) {
+      const t = legacyTime(p);
+      const fixed = {
+        ...p,
+        title: String(p.title || "").trim() || "دفعة سابقة",
+        amount: Number.isFinite(Number(p.amount)) && Number(p.amount) >= 0 ? Number(p.amount) : 0,
+        date: Ledger.validDate(String(p.date || "").slice(0, 10)) ? String(p.date).slice(0, 10) : Ledger.todayUAE(new Date(t)),
+        source: "import",
+        createdAt: t,
+        hasImage: false,
+      };
+      const { entry, errors } = Ledger.normalizeEntry(fixed, { now: new Date(t), allowZero: true });
+      if (errors) throw new Error(`payment ${p.id} can't be moved: ${errors.join(" ")}`);
+      if (typeof p.image === "string" && p.image.startsWith("data:")) {
+        await ledgerStore.putImage(entry.id, p.image);
+        entry.hasImage = true;
+      }
+      await ledgerStore.put(entry);
+    }
+  }
+  const after = await ledgerStore.load();
+  const saved = new Set(after.map((e) => e.id));
+  const missing = legacy.filter((p) => !saved.has(p.id));
+  if (missing.length) throw new Error(`${missing.length} payments didn't reach the ledger`);
+  store.ledgerMigrated = true;
+  console.log(`[ledger] moved ${todo.length} payments into the ledger (${after.length} in all)`);
+  return after;
+}
+
+async function loadLedgerOnce() {
+  try {
+    let entries = await ledgerStore.load();
+    if (!store.ledgerMigrated) entries = await migrateLegacyPayments(entries);
+    setLedgerMirror(entries);
+    ledgerReady = true;
+    saveStore(store);
+    return true;
+  } catch (e) {
+    console.error("[ledger] couldn't load the payments ledger:", e.message);
+    return false;
+  }
+}
+
+// The first try is awaited at startup; if it fails, it keeps trying in the
+// background (payment changes answer "try again shortly" until it works).
+async function loadLedgerWithRetry() {
+  if (await loadLedgerOnce()) return;
+  notifyAgentError("سجل المدفوعات", new Error("تعذّر تحميل سجل المدفوعات — سأعيد المحاولة تلقائيًا"));
+  let wait = 5000;
+  const again = async () => {
+    if (await loadLedgerOnce()) { console.log("[ledger] loaded after a retry"); return; }
+    wait = Math.min(wait * 2, 300000);
+    setTimeout(again, wait);
+  };
+  setTimeout(again, wait);
+}
+
+async function ledgerSave(entry) {
+  await ledgerStore.put(entry);
+  const rest = (store.payments || []).filter((p) => p.id !== entry.id);
+  setLedgerMirror([entry, ...rest]);
+  checkBudgetAfterPayment();
+  saveStore(store);
+  return entry;
+}
+
+async function ledgerDelete(id) {
+  await ledgerStore.remove(id);
+  setLedgerMirror((store.payments || []).filter((p) => p.id !== id));
+  checkBudgetAfterPayment();
+  saveStore(store);
+}
+
+// Saves an invoice photo sent with an entry. Returns a warning sentence if it
+// couldn't be kept (the entry itself is still saved).
+async function ledgerAttachImage(entry, dataUrl) {
+  if (typeof dataUrl !== "string" || !dataUrl) return null;
+  if (!parseDataUrl(dataUrl)) return "صورة الفاتورة بصيغة غير مدعومة، فلم تُحفظ.";
+  if (dataUrl.length > MAX_IMAGE_CHARS) return "صورة الفاتورة كبيرة جدًا، فلم تُحفظ.";
+  try {
+    await ledgerStore.putImage(entry.id, dataUrl);
+    entry.hasImage = true;
+    return null;
+  } catch (e) {
+    console.error("[ledger] invoice photo not saved:", e.message);
+    return "تعذّر حفظ صورة الفاتورة، والدفعة نفسها محفوظة.";
+  }
+}
+
+function ledgerContextText() {
+  const all = store.payments || [];
+  const today = Ledger.todayUAE();
+  const part = (period) => Ledger.summaryText(all, Ledger.rangeFor(period, today));
+  return `\n\nأرقام سجل المدفوعات الفعلية (محسوبة بالكود، لا تُعدّلها ولا تخترع غيرها):\n${part("this_month")}\n\nالشهر الماضي:\n${part("last_month")}\n\nهذه السنة:\n${part("this_year")}\n\nآخر الدفعات المسجّلة:\n${Ledger.listText(all, { limit: 10 })}`;
+}
 
 function todayKey() {
   const d = new Date();
@@ -419,6 +622,9 @@ const TOOLS = [
         why: { type: "string", description: "التبرير: لماذا هذا القرار مقترح الآن، بالاستناد لبيانات فعلية إن وُجدت." },
         meta: { type: "string", description: "تفاصيل رقمية مختصرة (نسبة خصم، ميزانية مقترحة، إلخ)." },
         from: { type: "string", description: "الجهة المقترحة (مثلاً: المدير العام، أو اسم القسم). افتراضيًا المدير العام." },
+        amount: { type: "number", description: "إن كان الطلب دفعة مالية: مبلغها بالدرهم. عند الموافقة تُجهَّز تلقائيًا كدفعة بسجل المدفوعات بانتظار تأكيد نواف." },
+        payee: { type: "string", description: "إن كان الطلب دفعة: الجهة المستفيدة." },
+        cat: { type: "string", enum: ["sup", "lic", "mkt", "cloud", "other"], description: "إن كان الطلب دفعة: فئتها (sup رسوم موردين، lic تراخيص، mkt إعلانات، cloud اشتراكات، other أخرى)." },
       },
       required: ["title", "why"],
     },
@@ -520,6 +726,51 @@ const TOOLS = [
         flightCost: { type: "number", description: "سعر الطيران للشخص بالدرهم، إن ذكره نواف. اتركه فارغًا إن لم يُذكر." },
       },
       required: ["destination", "nights"],
+    },
+  },
+  {
+    name: "ledger_summary",
+    description: "أرقام سجل المدفوعات الفعلية (مصاريف Loop المسجّلة): إجمالي فترة، الرصيد التراكمي، التوزيع حسب الفئة والشهر. الأرقام محسوبة بالكود. استخدمها لأي سؤال عن المصاريف أو المدفوعات بدل التخمين.",
+    input_schema: {
+      type: "object",
+      properties: {
+        period: { type: "string", enum: ["this_month", "last_month", "this_year", "all", "custom"], description: "الفترة. custom مع from وto." },
+        from: { type: "string", description: "مع custom: أول يوم بصيغة YYYY-MM-DD." },
+        to: { type: "string", description: "مع custom: آخر يوم بصيغة YYYY-MM-DD." },
+        cat: { type: "string", enum: ["sup", "lic", "mkt", "cloud", "other"], description: "فئة واحدة فقط إن طُلبت." },
+      },
+    },
+  },
+  {
+    name: "ledger_list",
+    description: "قائمة دفعات من سجل المدفوعات (الأحدث أولًا) مع الرصيد التراكمي بعد كل دفعة. استخدمها عندما يسأل نواف عن دفعات محددة أو آخر المدفوعات.",
+    input_schema: {
+      type: "object",
+      properties: {
+        period: { type: "string", enum: ["this_month", "last_month", "this_year", "all", "custom"], description: "الفترة. افتراضيًا all." },
+        from: { type: "string", description: "مع custom: أول يوم بصيغة YYYY-MM-DD." },
+        to: { type: "string", description: "مع custom: آخر يوم بصيغة YYYY-MM-DD." },
+        cat: { type: "string", enum: ["sup", "lic", "mkt", "cloud", "other"], description: "فئة واحدة فقط إن طُلبت." },
+        limit: { type: "number", description: "عدد الدفعات، افتراضيًا 15، وأقصاه 50." },
+      },
+    },
+  },
+  {
+    name: "propose_ledger_entry",
+    description: "تجهيز دفعة (مصروف دُفع فعلًا) لتسجيلها في سجل المدفوعات. لا تُسجّل إلا بعد أن يضغط نواف «سجّلها» في تيليجرام أو «تأكيد التسجيل» في اللوحة. استخدمها عندما يخبرك نواف بمصروف دفعه، بالأرقام التي ذكرها هو فقط. هذه الأداة لا تدفع أي مبلغ.",
+    input_schema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "وصف مختصر للدفعة." },
+        amount: { type: "number", description: "المبلغ بالدرهم كما ذكره نواف." },
+        date: { type: "string", description: "تاريخ الدفع YYYY-MM-DD. افتراضيًا اليوم." },
+        cat: { type: "string", enum: ["sup", "lic", "mkt", "cloud", "other"], description: "الفئة: sup رسوم موردين، lic تراخيص، mkt إعلانات، cloud اشتراكات، other أخرى." },
+        payee: { type: "string", description: "الجهة المستفيدة." },
+        method: { type: "string", description: "طريقة الدفع إن ذُكرت: تحويل بنكي، نقداً، بطاقة، شيك." },
+        invoice: { type: "string", description: "رقم الفاتورة إن ذُكر." },
+        notes: { type: "string", description: "ملاحظات." },
+      },
+      required: ["title", "amount"],
     },
   },
   INVOICE_TOOL,
@@ -1167,6 +1418,8 @@ async function callDepartmentCore(deptId, instruction, images) {
     }
   }
 
+  if (deptId === "accounting") systemText += ledgerContextText();
+
   if (deptId === "marketing") {
     const media = await fetchOwnRecentMedia();
     if (media && media.length) {
@@ -1292,11 +1545,12 @@ async function runGMCore(userText, displayText, images, opts = {}) {
   let finalText = null;
   let consultedAll = [];
   const invoicesMade = [];
+  const ledgerDraftsMade = [];
 
   // Today's already-prepared material, so asking "what's the briefing?" from a
   // second device returns what was actually sent this morning instead of
   // silently regenerating a different one.
-  let system = GM_SYSTEM + APPROVAL_RULE + workspaceNote();
+  let system = GM_SYSTEM + APPROVAL_RULE + LEDGER_RULE + workspaceNote();
   system += `\n\nتاريخ اليوم بصيغة YYYY-M-D هو: ${todayKey()}. إذا سألك نواف عن يوم سابق (أمس، الأسبوع اللي فات، أو تاريخ محدد)، احسب التاريخ المطلوب بصيغة YYYY-M-D واستخدم أداة get_archived_day لجلبه — لا تعتمد على ذاكرتك من المحادثة الحالية وحدها لأيام سابقة.`;
   const ready = [];
   if (store.dailyBriefing?.day === todayKey()) {
@@ -1357,6 +1611,23 @@ async function runGMCore(userText, displayText, images, opts = {}) {
         responseText = await runWorkspaceTool(tu.name, tu.input, "gm");
       } else if (tu.name === "create_invoice") {
         responseText = createInvoiceFromTool(tu.input || {}, invoicesMade);
+      } else if (tu.name === "ledger_summary" || tu.name === "ledger_list") {
+        const q = tu.input || {};
+        const range = Ledger.rangeFor(q.period || "all", Ledger.todayUAE(), { from: q.from, to: q.to });
+        const cat = Ledger.CATS.includes(q.cat) ? q.cat : null;
+        const notReady = ledgerReady ? "" : "\n(تنبيه: سجل المدفوعات لم يُحمّل بالكامل بعد، فقد تكون الأرقام ناقصة.)";
+        responseText = (tu.name === "ledger_summary"
+          ? Ledger.summaryText(store.payments || [], { ...range, cat })
+          : Ledger.listText(store.payments || [], { ...range, cat, limit: Number(q.limit) || 15 })) + notReady;
+      } else if (tu.name === "propose_ledger_entry") {
+        const made = createLedgerDraft(tu.input || {}, { source: "gm" });
+        if (made.errors) {
+          responseText = `لم تُجهّز الدفعة: ${made.errors.join(" ")}`;
+        } else {
+          const e = made.draft.entry;
+          ledgerDraftsMade.push({ id: made.draft.id, ...e });
+          responseText = `جُهّزت الدفعة "${e.title}" بمبلغ ${e.amount} د.إ بتاريخ ${e.date}، وهي بانتظار تأكيد نواف بالزر (في تيليجرام أو تحت ردّك في اللوحة). لم تُسجّل بعد — لا تقل إنها سُجّلت.`;
+        }
       } else if (tu.name === "get_archived_day") {
         const date = (tu.input?.date || "").trim();
         const day = store.archive?.[date];
@@ -1407,11 +1678,11 @@ async function runGMCore(userText, displayText, images, opts = {}) {
           responseText = `تعذر الوصول لمجلد الموردين: ${e.message}`;
         }
       } else if (tu.name === "propose_approval") {
-        const { title, why, meta, from } = tu.input || {};
+        const { title, why, meta, from, amount, payee, cat } = tu.input || {};
         if (!title || !why) {
           responseText = "لم يُسجّل الاقتراح — title وwhy مطلوبان.";
         } else {
-          createApproval({ title, why, meta, from });
+          createApproval({ title, why, meta, from, payment: Number(amount) > 0 ? { amount, payee, cat } : null });
           responseText = `تم تسجيل الاقتراح وهو بانتظار موافقتك الآن: "${title}".`;
         }
       } else if (tu.name === "upsert_customer") {
@@ -1534,10 +1805,10 @@ async function runGMCore(userText, displayText, images, opts = {}) {
   const reply = finalText || "تم تنفيذ طلبك.";
   const depts = [...new Set(consultedAll)];
   store.gmDisplayLog.push({ role: "user", text: displayText || userText || "📎 صورة", ts: Date.now() });
-  store.gmDisplayLog.push({ role: "gm", text: reply, depts, ts: Date.now(), ...(invoicesMade.length ? { invoices: invoicesMade } : {}) });
+  store.gmDisplayLog.push({ role: "gm", text: reply, depts, ts: Date.now(), ...(invoicesMade.length ? { invoices: invoicesMade } : {}), ...(ledgerDraftsMade.length ? { ledgerDrafts: ledgerDraftsMade } : {}) });
   store.gmDisplayLog = store.gmDisplayLog.slice(-100);
   saveStore(store);
-  return { reply, depts, invoices: invoicesMade };
+  return { reply, depts, invoices: invoicesMade, ledgerDrafts: ledgerDraftsMade };
 }
 
 // create_invoice: checked and totalled by plain code (invoices.js), kept in
@@ -1630,14 +1901,16 @@ function monthKey(date = new Date()) {
 // and the most profitable package, since we don't have a hard bookings/
 // revenue ledger to compute that part deterministically.
 // ---------------------------------------------------------------------------
-const EXPENSE_CAT_LABELS = { sup: "رسوم موردين", lic: "تراخيص", mkt: "إعلانات", cloud: "اشتراكات", other: "أخرى" };
+const EXPENSE_CAT_LABELS = Ledger.CAT_LABELS;
+// Payments are added up in fils, so totals don't pick up floating-point dust.
+const sumPayments = (list) => Ledger.fromFils((list || []).reduce((s, p) => s + (Number.isInteger(p.amountFils) ? p.amountFils : Ledger.toFils(p.amount) || 0), 0));
 
 function computeExpenseSummary(periodDays) {
   const cutoff = Date.now() - periodDays * 86400000;
   const inPeriod = (store.payments || []).filter((p) => new Date(p.date).getTime() >= cutoff);
-  const total = inPeriod.reduce((s, p) => s + Number(p.amount || 0), 0);
+  const total = sumPayments(inPeriod);
   const byCat = {};
-  inPeriod.forEach((p) => { byCat[p.cat] = (byCat[p.cat] || 0) + Number(p.amount || 0); });
+  for (const k of new Set(inPeriod.map((p) => p.cat))) byCat[k] = sumPayments(inPeriod.filter((p) => p.cat === k));
   const topCats = Object.entries(byCat).sort((a, b) => b[1] - a[1]).slice(0, 3);
   return { total, count: inPeriod.length, topCats };
 }
@@ -1647,9 +1920,7 @@ function computeExpenseSummary(periodDays) {
 function checkBudgetAfterPayment() {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const used = (store.payments || [])
-    .filter((p) => new Date(p.date).getTime() >= monthStart)
-    .reduce((s, p) => s + Number(p.amount || 0), 0);
+  const used = sumPayments((store.payments || []).filter((p) => new Date(p.date).getTime() >= monthStart));
   if (!store.settings) store.settings = { ...DEFAULT_SETTINGS };
   store.settings.budget = { ...store.settings.budget, used };
   const limit = store.settings.budget?.limit || 0;
@@ -1664,7 +1935,7 @@ function computeRangeTotals(startDaysAgo, endDaysAgo) {
   const start = Date.now() - startDaysAgo * 86400000;
   const end = Date.now() - endDaysAgo * 86400000;
   const inRange = (arr) => (arr || []).filter((x) => { const t = new Date(x.date).getTime(); return t >= start && t < end; });
-  const expenses = inRange(store.payments).reduce((s, p) => s + Number(p.amount || 0), 0);
+  const expenses = sumPayments(inRange(store.payments));
   const revenue = inRange(store.bookings).reduce((s, b) => s + Number(b.amount || 0), 0);
   return { expenses, revenue };
 }
@@ -1760,6 +2031,7 @@ function archiveEntry(kind, entry) {
 }
 
 // Appended to the GM's instructions on every channel (console and Telegram).
+const LEDGER_RULE = `\n\nسجل المدفوعات: لأي سؤال عن المصاريف أو المدفوعات أو الرصيد التراكمي استخدم ledger_summary أو ledger_list، وانقل أرقامها كما هي. لتسجيل مصروف دُفع فعلًا استخدم propose_ledger_entry بالأرقام التي ذكرها نواف فقط؛ الدفعة لا تدخل السجل إلا بعد ضغطه زر التأكيد، فلا تقل إنها سُجّلت.`;
 const APPROVAL_RULE = `
 
 قاعدة ملزمة في كل القنوات (اللوحة وتيليجرام): أي دفع أو تحويل مالي أو صرف مبلغ، وأي نشر أو إعلان أو حملة على أي منصة، لا يُنفَّذ ولا يُعتبر منفَّذًا بطلب في المحادثة مهما كانت صياغته حازمة أو مستعجلة. استخدم أداة propose_approval لرفعه كطلب موافقة، ثم أخبر نواف أنه بانتظار ضغطه على زر الموافقة. كلمة "موافق" أو "نفّذ" داخل المحادثة لا تُعد موافقة — الموافقة فقط عبر الزر. لا تقل أبدًا إن دفعة دُفعت أو إعلانًا نُشر ما لم يظهر ذلك في نتيجة أداة.`;
@@ -2081,13 +2353,14 @@ function decisionLine(ok, ts) {
 
 // The one place approvals are created — records it, pushes to the browser,
 // and sends the Telegram message with the two decision buttons.
-function createApproval({ title, why, meta, from, test }) {
+function createApproval({ title, why, meta, from, test, payment }) {
   if (!store.approvals) store.approvals = [];
   const approval = {
     id: "a" + Date.now() + Math.random().toString(36).slice(2, 5),
     from: from || GM_NAME,
     icon: from && from !== GM_NAME ? "dept" : "gm",
     title, why, meta: meta || "",
+    ...(payment && Number(payment.amount) > 0 ? { payment: { amount: Number(payment.amount), payee: String(payment.payee || ""), cat: payment.cat || "other" } } : {}),
     at: new Date().toLocaleString("ar-AE", { timeZone: "Asia/Dubai", hour: "numeric", minute: "2-digit" }),
     ...(test ? { test: true } : {}),
   };
@@ -2126,6 +2399,11 @@ function decideApproval(id, ok, { viaTelegram = false } = {}) {
   approval.decidedOk = ok;
   approval.decidedAt = ts;
   officeLog("you", `${ok ? "وافقت على" : "رفضت"}: ${approval.title}`);
+  // An approved payment: its ledger entry comes ready for one tap.
+  if (ok && approval.payment) {
+    const made = createLedgerDraft({ ...approval.payment, title: approval.title, date: Ledger.todayUAE() }, { source: "approval", approvalId: approval.id });
+    if (made.errors) console.error("[ledger] draft from approval not made:", made.errors.join(" "));
+  }
   officeEmit("decided", { id, ok, from: approval.from, title: approval.title });
   officeEmit("metrics", officeMetrics());
   // Decided in the web app: bring the Telegram message in line (the Telegram
@@ -2135,6 +2413,78 @@ function decideApproval(id, ok, { viaTelegram = false } = {}) {
       .catch((e) => tgLogError("approval message update", e));
   }
   return approval;
+}
+
+// ---------------------------------------------------------------------------
+// Ledger drafts — a payment the GM (or an approved request) wants recorded.
+// Nothing reaches the ledger until Nawaf taps "سجّلها" in Telegram or
+// "تأكيد التسجيل" in the console; a draft can't be saved twice.
+// ---------------------------------------------------------------------------
+function ledgerDraftText(d) {
+  const h = telegram.escapeHtml;
+  const e = d.entry;
+  const lines = ["🧾 <b>دفعة جاهزة للتسجيل في سجل المدفوعات</b>", "", `<b>${h(e.title)}</b>`];
+  if (e.payee) lines.push(`الجهة: ${h(e.payee)}`);
+  lines.push(`المبلغ: <b>${h(e.amount.toLocaleString("en-US", { maximumFractionDigits: 2 }))} د.إ</b>`);
+  lines.push(`تاريخ الدفع: ${h(e.date)}`, `الفئة: ${h(Ledger.CAT_LABELS[e.cat] || e.cat)}`, `المصدر: ${h(Ledger.SOURCE_LABELS[e.source] || e.source)}`);
+  if (e.notes) lines.push(h(e.notes));
+  lines.push("", "لا تُسجّل إلا بعد ضغطك على «سجّلها».");
+  return lines.join("\n");
+}
+
+function ledgerDraftKeyboard(id) {
+  return { inline_keyboard: [[
+    { text: "✅ سجّلها", callback_data: `ld:ok:${id}` },
+    { text: "✖️ تجاهل", callback_data: `ld:no:${id}` },
+  ]] };
+}
+
+function ledgerDraftDecisionLine(ok, ts) {
+  return `${ok ? "✅ <b>سُجّلت في سجل المدفوعات</b>" : "✖️ <b>تم التجاهل</b>"}\n🕒 ${telegram.uaeTime(new Date(ts))} (توقيت الإمارات)`;
+}
+
+// → { draft } or { errors }
+function createLedgerDraft(input, { source = "gm", approvalId = null } = {}) {
+  const { entry, errors } = Ledger.normalizeEntry({ ...ledgerInput(input), source, approvalId }, { now: new Date() });
+  if (errors) return { errors };
+  entry.source = source;
+  const draft = { id: "ld" + Date.now() + Math.random().toString(36).slice(2, 6), entry, at: Date.now() };
+  store.ledgerDrafts = [draft, ...(store.ledgerDrafts || [])].slice(0, 20);
+  saveStore(store);
+  officeLog("accounting", `دفعة بانتظار تأكيدك: ${entry.title}`);
+  if (telegram.enabled) {
+    telegram.sendMessage(ledgerDraftText(draft), { reply_markup: ledgerDraftKeyboard(draft.id) })
+      .then((msg) => {
+        const live = (store.ledgerDrafts || []).find((d) => d.id === draft.id);
+        if (live) { live.tgMessageId = msg.message_id; saveStore(store); }
+      })
+      .catch((e) => tgLogError("ledger draft message", e));
+  }
+  return { draft };
+}
+
+// Saves (ok) or drops a draft. → { draft, entry } or null if it's already gone.
+async function decideLedgerDraft(id, ok, { viaTelegram = false } = {}) {
+  const draft = (store.ledgerDrafts || []).find((d) => d.id === id);
+  if (!draft) return null;
+  if (ok && !ledgerReady) throw new Error("ledger not ready");
+  store.ledgerDrafts = store.ledgerDrafts.filter((d) => d.id !== id); // taken first, so a second tap finds nothing
+  let entry = null;
+  if (ok) {
+    try {
+      entry = await ledgerSave({ ...draft.entry, updatedAt: Date.now() });
+    } catch (e) {
+      store.ledgerDrafts.unshift(draft);
+      throw e;
+    }
+  }
+  saveStore(store);
+  const ts = Date.now();
+  if (!viaTelegram && telegram.enabled && draft.tgMessageId) {
+    telegram.editMessageText(draft.tgMessageId, `${ledgerDraftText(draft)}\n\n${ledgerDraftDecisionLine(ok, ts)}`)
+      .catch((e) => tgLogError("ledger draft message update", e));
+  }
+  return { draft, entry, ts };
 }
 
 // Short Telegram alert when an agent fails. The same agent failing with the
@@ -2391,6 +2741,25 @@ async function handleTelegramUpdate(update) {
   if (cq) {
     // Trading Desk approval buttons are handled by the Trading Desk's own code.
     if (tradingDesk.ownsCallback(cq.data)) return tradingDesk.handleTelegramCallback(cq);
+    const ld = /^ld:(ok|no):(.+)$/.exec(cq.data || "");
+    if (ld) {
+      const ok = ld[1] === "ok";
+      const messageId = cq.message?.message_id;
+      let done = null;
+      try { done = await decideLedgerDraft(ld[2], ok, { viaTelegram: true }); }
+      catch (e) {
+        console.error("[ledger] draft not saved:", e.message);
+        return telegram.answerCallbackQuery(cq.id, "تعذّر التسجيل الآن — جرّب بعد دقيقة");
+      }
+      if (!done) {
+        await telegram.answerCallbackQuery(cq.id, "سبق البتّ في هذه الدفعة");
+        if (messageId) await telegram.editMessageText(messageId, `${telegram.escapeHtml(cq.message.text || "")}\n\n⚪ هذه الدفعة لم تعد بانتظار التأكيد.`).catch(() => {});
+        return;
+      }
+      await telegram.answerCallbackQuery(cq.id, ok ? "سُجّلت ✅" : "تم التجاهل");
+      if (messageId) await telegram.editMessageText(messageId, `${ledgerDraftText(done.draft)}\n\n${ledgerDraftDecisionLine(ok, done.ts)}`).catch((e) => tgLogError("ledger draft edit", e));
+      return;
+    }
     const m = /^ap:(ok|no):(.+)$/.exec(cq.data || "");
     if (!m) return telegram.answerCallbackQuery(cq.id);
     const ok = m[1] === "ok";
@@ -2444,6 +2813,9 @@ app.use(cors({
 // without a "Content-Type: application/json" header, which avoids the CORS
 // preflight (OPTIONS) round-trip that some free hosting edges mishandle.
 app.use(express.json({ type: () => true, limit: "25mb" })); // voice clips + images arrive as base64
+// No request is handled before the saved store has loaded (or the tries to
+// load it have run out): a change made to the empty startup copy would be lost.
+app.use((req, res, next) => { storeReady.then(() => next(), next); });
 
 // ---------------------------------------------------------------------------
 // Login — one password (CONSOLE_PASSWORD) for the console, /office and every
@@ -2829,6 +3201,8 @@ app.get("/api/state", (req, res) => {
     competitorReport: store.competitorReport,
     priceHistory: store.priceHistory || [],
     payments: store.payments || [],
+    ledgerDrafts: (store.ledgerDrafts || []).map(({ id, entry, at }) => ({ id, at, ...entry, id })),
+    ledgerReady,
     approvals: store.approvals || [],
     decided: store.decided || [],
     settings: store.settings || DEFAULT_SETTINGS,
@@ -2843,46 +3217,93 @@ app.get("/api/state", (req, res) => {
   });
 });
 
-app.post("/api/payments", (req, res) => {
-  const p = req.body || {};
-  if (!p.amount || !p.title) return res.status(400).json({ error: "amount and title are required" });
-  const payment = {
-    id: "p" + Date.now(),
-    cat: p.cat || "other",
-    title: p.title,
-    payee: p.payee || "",
-    amount: Number(p.amount) || 0,
-    date: p.date || todayISO(),
-    method: p.method || "",
-    invoice: p.invoice || "",
-    notes: p.notes || "",
-    image: p.image || null,
-    bookingId: p.bookingId || null, // supplier cost tied to a booking → profit per package
-  };
-  if (!store.payments) store.payments = [];
-  store.payments.unshift(payment);
-  checkBudgetAfterPayment();
-  saveStore(store);
-  res.json(payment);
+const ledgerBusy = (res) => res.status(503).json({ error: "سجل المدفوعات غير متاح مؤقتًا — حاول بعد دقيقة." });
+// Fields a request may not set directly.
+const LEDGER_FIXED_FIELDS = ["id", "createdAt", "updatedAt", "amountFils", "hasImage", "source", "image", "removeImage"];
+const ledgerInput = (body) => {
+  const out = { ...(body || {}) };
+  for (const k of LEDGER_FIXED_FIELDS) delete out[k];
+  return out;
+};
+
+app.post("/api/payments", async (req, res) => {
+  if (!ledgerReady) return ledgerBusy(res);
+  const body = req.body || {};
+  const source = ["manual", "scan", "recurring"].includes(body.source) ? body.source : body.image ? "scan" : "manual";
+  const { entry, errors } = Ledger.normalizeEntry({ ...ledgerInput(body), source }, { now: new Date() });
+  if (errors) return res.status(400).json({ error: errors.join(" ") });
+  try {
+    const warning = await ledgerAttachImage(entry, body.image);
+    await ledgerSave(entry);
+    res.json(warning ? { ...entry, warning } : entry);
+  } catch (e) {
+    console.error("[ledger] payment not saved:", e.message);
+    res.status(502).json({ error: "تعذّر حفظ الدفعة — لم تُسجّل. حاول مرة ثانية." });
+  }
 });
 
-// Edit a saved payment (amount, category, linked booking…).
-app.patch("/api/payments/:id", (req, res) => {
+// Edit a saved payment (amount, category, linked booking…). An image sent as
+// a data URL replaces the photo; removeImage: true removes it; anything else
+// keeps it.
+app.patch("/api/payments/:id", async (req, res) => {
+  if (!ledgerReady) return ledgerBusy(res);
+  const prev = (store.payments || []).find((x) => x.id === req.params.id);
+  if (!prev) return res.status(404).json({ error: "not found" });
+  const body = req.body || {};
+  const { entry, errors } = Ledger.normalizeEntry(ledgerInput(body), { now: new Date(), prev });
+  if (errors) return res.status(400).json({ error: errors.join(" ") });
+  try {
+    let warning = null;
+    if (body.removeImage === true && prev.hasImage) { await ledgerStore.removeImage(entry.id); entry.hasImage = false; }
+    else warning = await ledgerAttachImage(entry, body.image);
+    await ledgerSave(entry);
+    res.json(warning ? { ...entry, warning } : entry);
+  } catch (e) {
+    console.error("[ledger] payment edit not saved:", e.message);
+    res.status(502).json({ error: "تعذّر حفظ التعديل — بقيت الدفعة كما كانت." });
+  }
+});
+
+app.delete("/api/payments/:id", async (req, res) => {
+  if (!ledgerReady) return ledgerBusy(res);
+  try {
+    await ledgerDelete(req.params.id);
+    res.json({ ok: true });
+  } catch (e) {
+    console.error("[ledger] payment not deleted:", e.message);
+    res.status(502).json({ error: "تعذّر حذف الدفعة — حاول مرة ثانية." });
+  }
+});
+
+// The invoice photo of one entry, kept apart from the entries.
+app.get("/api/payments/:id/image", async (req, res) => {
   const p = (store.payments || []).find((x) => x.id === req.params.id);
-  if (!p) return res.status(404).json({ error: "not found" });
-  const body = { ...(req.body || {}) };
-  delete body.id;
-  if ("amount" in body) body.amount = Number(body.amount) || 0;
-  if ("bookingId" in body) body.bookingId = body.bookingId || null;
-  Object.assign(p, body);
-  saveStore(store);
-  res.json(p);
+  if (!p) return res.status(404).end();
+  try {
+    const parsed = parseDataUrl(p.image || (p.hasImage ? await ledgerStore.getImage(p.id) : null));
+    if (!parsed) return res.status(404).end();
+    res.set("Cache-Control", "private, max-age=86400");
+    res.type(parsed.type).send(parsed.buffer);
+  } catch (e) {
+    console.error("[ledger] photo not read:", e.message);
+    res.status(502).end();
+  }
 });
 
-app.delete("/api/payments/:id", (req, res) => {
-  store.payments = (store.payments || []).filter((p) => p.id !== req.params.id);
-  saveStore(store);
-  res.json({ ok: true });
+// The ledger with its running total and monthly view, worked out by ledger.js.
+// ?period=this_month|last_month|this_year|all or ?from=YYYY-MM-DD&to=…, &cat=…
+app.get("/api/ledger", (req, res) => {
+  const q = req.query || {};
+  const range = q.from || q.to ? Ledger.rangeFor("custom", Ledger.todayUAE(), { from: q.from, to: q.to }) : Ledger.rangeFor(q.period || "all", Ledger.todayUAE());
+  const cat = Ledger.CATS.includes(q.cat) ? q.cat : null;
+  const v = Ledger.view(store.payments || [], { ...range, cat });
+  res.json({ ready: ledgerReady, ...v, rows: v.rows.slice().reverse(), problems: Ledger.checkView(v) });
+});
+
+// The console page and the GM use the same totals code.
+app.get("/assets/ledger.js", (req, res) => {
+  res.set("Cache-Control", "no-cache");
+  res.type("application/javascript").sendFile(path.join(__dirname, "ledger.js"));
 });
 
 // A printable invoice page — opens in the browser, which Safari on iPad can
@@ -2911,13 +3332,14 @@ app.get("/api/payments/:id/invoice", (req, res) => {
   const p = (store.payments || []).find((x) => x.id === req.params.id);
   if (!p) return res.status(404).send("الفاتورة غير موجودة.");
   const catLabel = EXPENSE_CAT_LABELS[p.cat] || p.cat;
+  const h = telegram.escapeHtml; // the entry's text can come from an invoice photo
   res.set("Content-Type", "text/html; charset=utf-8");
   res.send(`<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>فاتورة — ${p.title}</title>
+<title>فاتورة — ${h(p.title)}</title>
 <style>
   @media print { @page { margin: 18mm; } }
   body { font-family: -apple-system, 'Segoe UI', Tahoma, sans-serif; max-width: 680px; margin: 40px auto; padding: 0 24px; color: #1a1a1a; }
@@ -2940,18 +3362,30 @@ app.get("/api/payments/:id/invoice", (req, res) => {
   <h1>فاتورة</h1>
 </div>
 <table>
-  <tr><td>الوصف</td><td>${p.title}</td></tr>
-  <tr><td>الجهة المستفيدة</td><td>${p.payee || "—"}</td></tr>
+  <tr><td>الوصف</td><td>${h(p.title)}</td></tr>
+  <tr><td>الجهة المستفيدة</td><td>${h(p.payee || "—")}</td></tr>
   <tr><td>الفئة</td><td>${catLabel}</td></tr>
-  <tr><td>تاريخ الدفع</td><td>${p.date}</td></tr>
-  <tr><td>طريقة الدفع</td><td>${p.method || "—"}</td></tr>
-  <tr><td>رقم الفاتورة</td><td>${p.invoice || "—"}</td></tr>
-  ${p.notes ? `<tr><td>ملاحظات</td><td>${p.notes}</td></tr>` : ""}
+  <tr><td>تاريخ الدفع</td><td>${h(p.date)}</td></tr>
+  <tr><td>طريقة الدفع</td><td>${h(p.method || "—")}</td></tr>
+  <tr><td>رقم الفاتورة</td><td>${h(p.invoice || "—")}</td></tr>
+  ${p.notes ? `<tr><td>ملاحظات</td><td>${h(p.notes)}</td></tr>` : ""}
 </table>
 <div class="total">الإجمالي: ${p.amount} د.إ</div>
 <div class="foot">Loop Travel &amp; Tourism — الإمارات العربية المتحدة | WhatsApp: +971 54 544 4003</div>
 </body>
 </html>`);
+});
+
+app.post("/api/ledger-drafts/:id/decide", async (req, res) => {
+  const ok = (req.body || {}).decision === "save";
+  try {
+    const done = await decideLedgerDraft(req.params.id, ok);
+    if (!done) return res.status(404).json({ error: "هذه الدفعة لم تعد بانتظار التأكيد." });
+    res.json({ ok: true, saved: ok, entry: done.entry });
+  } catch (e) {
+    console.error("[ledger] draft not saved:", e.message);
+    res.status(503).json({ error: "تعذّر التسجيل الآن — حاول بعد دقيقة." });
+  }
 });
 
 app.post("/api/approvals/:id/decide", (req, res) => {
@@ -3470,7 +3904,11 @@ app.get("/api/marketing/content/refresh", (req, res) => {
 });
 
 app.get("/api/reset", (req, res) => {
+  // The payments ledger lives apart from the store and is kept: delete
+  // entries one by one from the accounting page instead.
+  const keep = store.ledgerMigrated ? store.payments : null;
   store = JSON.parse(JSON.stringify(EMPTY_STORE));
+  if (keep) { store.ledgerMigrated = true; store.payments = keep; }
   saveStore(store);
   res.json({ ok: true });
 });
